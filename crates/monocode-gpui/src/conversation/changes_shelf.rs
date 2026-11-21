@@ -4,8 +4,7 @@
 //! scrolling back to the reply.
 use super::*;
 use crate::pane_motion::PaneSlide;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
-use gpui::rgb;
+use crate::right_panel::{format_integer, tabular};
 use std::{cell::RefCell, time::Instant};
 
 const SQUARES: usize = 5;
@@ -117,20 +116,20 @@ impl Conversation {
                                 .font_features(tabular())
                                 .child(
                                     div()
-                                        .text_color(rgb(DIFF_ADD))
+                                        .text_color(diff_foreground(true))
                                         .child(format!("+{}", format_integer(additions))),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(DIFF_DEL))
+                                        .text_color(diff_foreground(false))
                                         .child(format!("-{}", format_integer(deletions))),
                                 ),
                         )
                         .child(div().flex().items_center().gap(px(1.5)).children(
                             squares.into_iter().map(|square| {
                                 div().size(px(6.)).rounded(px(1.5)).bg(match square {
-                                    Square::Add => rgb(DIFF_ADD).into(),
-                                    Square::Del => rgb(DIFF_DEL).into(),
+                                    Square::Add => diff_foreground(true),
+                                    Square::Del => diff_foreground(false),
                                     Square::Empty => content(0.12),
                                 })
                             }),

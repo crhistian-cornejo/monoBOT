@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FontWeight, Hsla, PromptLevel, Role,
-    SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, uniform_list,
+    SharedString, Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
 use monocode_core::{
     agent::{AccessMode, Settings},
@@ -176,13 +176,12 @@ fn status_letter(status: &str) -> &'static str {
     }
 }
 pub(crate) fn status_color(status: &str) -> Hsla {
-    rgb(match status {
-        "untracked" => SKY_400,
-        "added" => DIFF_ADD,
-        "deleted" => DIFF_DEL,
-        _ => AMBER_400,
-    })
-    .into()
+    match status {
+        "untracked" => info(),
+        "added" => diff_foreground(true),
+        "deleted" => diff_foreground(false),
+        _ => warning(),
+    }
 }
 fn sync_status_label(index: &DiffIndex) -> String {
     let plural = |n: i64| if n == 1 { "" } else { "s" };

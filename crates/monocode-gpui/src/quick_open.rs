@@ -13,7 +13,9 @@ use std::sync::{
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
     New,
+    SwitchProject,
     Project,
+    NextAttention,
     Model,
     Settings,
     Sidebar,
@@ -26,7 +28,13 @@ pub(crate) enum Command {
 }
 const COMMANDS: &[(Command, &str, &str)] = &[
     (Command::New, "New conversation", "⌘N"),
+    (Command::SwitchProject, "Switch project", "⌘⇧O"),
     (Command::Project, "Open project", "⌘O"),
+    (
+        Command::NextAttention,
+        "Next session needing attention",
+        "⌘⇧U",
+    ),
     (Command::Model, "Switch model", "⌘."),
     (Command::Settings, "Open settings", "⌘,"),
     (Command::Sidebar, "Toggle sidebar", "⌘B"),

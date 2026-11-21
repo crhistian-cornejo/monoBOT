@@ -1656,6 +1656,13 @@ pub(crate) struct PickerMono {
     pub color: u32,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ProjectMeta {
+    pub branch: Option<String>,
+    pub attention: usize,
+    pub working: usize,
+}
+
 /// The project picker fills its host (`size_full`), so a menu or popover
 /// holding it gives it this height; without one it collapses to the card's
 /// padding and the rows fall outside the card.
@@ -1666,12 +1673,14 @@ pub(crate) const PROJECT_PICKER_HEIGHT: f32 = 360.;
 pub(crate) struct ProjectPicker {
     appearance:
         std::collections::HashMap<String, monocode_core::project_appearance::ProjectAppearance>,
+    meta: std::collections::HashMap<String, ProjectMeta>,
     projects: Vec<String>,
     monos: Vec<PickerMono>,
     active_mono: Option<String>,
     current: String,
     active: usize,
     allow_remote: bool,
+    wide: bool,
     search: Entity<input::Input>,
     _changed: Subscription,
 }
@@ -1690,12 +1699,14 @@ impl ProjectPicker {
         }
         Self {
             appearance: Default::default(),
+            meta: Default::default(),
             projects,
             monos: Vec::new(),
             active_mono: None,
             current: current.into(),
             active: 0,
             allow_remote: false,
+            wide: false,
             search,
             _changed: changed,
         }
@@ -1716,6 +1727,25 @@ impl ProjectPicker {
     }
     pub(crate) fn allow_remote(mut self) -> Self {
         self.allow_remote = true;
+        self
+    }
+    pub(crate) fn wide(mut self) -> Self {
+        self.wide = true;
+        self
+    }
+    pub(crate) fn meta(mut self, meta: std::collections::HashMap<String, ProjectMeta>) -> Self {
+        self.meta = meta;
+        self
+    }
+    /// Pre-selects the most recently used other project so opening the quick
+    /// switcher and pressing Enter immediately flips to the previous project.
+    pub(crate) fn preselect_previous(mut self) -> Self {
+        if self.active_mono.is_none()
+            && self.projects.len() >= 2
+            && self.projects.first().map(String::as_str) == Some(self.current.as_str())
+        {
+            self.active = self.monos.len() + 1;
+        }
         self
     }
     pub(crate) fn appearance(
@@ -1744,11 +1774,19 @@ impl ProjectPicker {
         self
     }
     fn matching_monos(&self, cx: &gpui::App) -> Vec<&PickerMono> {
-        let query = self.search.read(cx).content.trim().to_lowercase();
-        self.monos
+        let query = self.search.read(cx).content.trim();
+        if query.is_empty() {
+            return self.monos.iter().collect();
+        }
+        let mut scored: Vec<_> = self
+            .monos
             .iter()
-            .filter(|mono| mono.name.to_lowercase().contains(&query))
-            .collect()
+            .filter_map(|mono| {
+                monocode_core::composer::score(query, &mono.name).map(|score| (score, mono))
+            })
+            .collect();
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().map(|(_, mono)| mono).collect()
     }
     fn label(&self, path: &str) -> String {
         self.appearance
@@ -1756,17 +1794,41 @@ impl ProjectPicker {
             .map_or_else(|| project_name(path), |a| a.label(path))
     }
     fn matches(&self, cx: &gpui::App) -> Vec<String> {
-        let query = self.search.read(cx).content.to_lowercase();
-        self.projects
+        let query = self.search.read(cx).content.trim();
+        if query.is_empty() {
+            return self.projects.clone();
+        }
+        let lower = query.to_lowercase();
+        let mut scored: Vec<(i64, usize, String)> = self
+            .projects
             .iter()
-            .filter(|path| {
-                query.is_empty()
-                    || format!("{}\n{}", self.label(path), path)
-                        .to_lowercase()
-                        .contains(&query)
+            .enumerate()
+            .filter_map(|(ix, path)| {
+                let label = self.label(path);
+                let branch = self
+                    .meta
+                    .get(path)
+                    .and_then(|m| m.branch.as_deref())
+                    .unwrap_or("");
+                let score = monocode_core::composer::score(query, &label)
+                    .map(|s| s + 200)
+                    .or_else(|| monocode_core::composer::score(query, path))
+                    .or_else(|| {
+                        (!branch.is_empty())
+                            .then(|| monocode_core::composer::score(query, branch))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        format!("{label}\n{path}\n{branch}")
+                            .to_lowercase()
+                            .contains(&lower)
+                            .then_some(0)
+                    })?;
+                Some((score, ix, path.clone()))
             })
-            .cloned()
-            .collect()
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, path)| path).collect()
     }
     fn step(&mut self, direction: isize, cx: &mut Context<Self>) {
         let count = self.matching_monos(cx).len() + self.matches(cx).len();
@@ -1891,6 +1953,11 @@ impl Render for ProjectPicker {
             let ix = mono_count + project_ix;
             let active = self.active == ix;
             let current = self.active_mono.is_none() && path == self.current;
+            let meta = self.meta.get(&path);
+            let branch = meta.and_then(|m| m.branch.clone());
+            let attention = meta.map_or(0, |m| m.attention);
+            let working = meta.map_or(0, |m| m.working);
+            let wide = self.wide;
             div()
                 .id(("project-option", ix))
                 .debug_selector(move || format!("project-picker-project-{project_ix}"))
@@ -1940,7 +2007,8 @@ impl Render for ProjectPicker {
                     div()
                         .min_w_0()
                         .flex_shrink_0()
-                        .max_w(px(286. - 12. - 20. - 36.))
+                        .when(!wide, |d| d.max_w(px(286. - 12. - 20. - 36.)))
+                        .when(wide, |d| d.max_w(px(220.)))
                         .truncate()
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -1950,13 +2018,52 @@ impl Render for ProjectPicker {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .max_w(px(112.))
+                        .when(!wide, |d| d.max_w(px(112.)))
                         .truncate()
                         .font_family("Menlo")
                         .text_size(px(11.))
                         .text_color(content(0.4))
                         .child(pretty_parent(&path)),
                 )
+                .when(wide, |d| {
+                    d.when_some(branch, |d, branch| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(120.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(content(0.06))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(10.5))
+                                .text_color(content(0.55))
+                                .child(icon("git-branch", 10.).text_color(content(0.45)))
+                                .child(div().min_w_0().truncate().child(branch)),
+                        )
+                    })
+                })
+                .when(attention > 0 || working > 0, |d| {
+                    let dot_color = if attention > 0 {
+                        warning()
+                    } else {
+                        accent_color()
+                    };
+                    let count = if attention > 0 { attention } else { working };
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(10.5))
+                            .text_color(dot_color)
+                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                            .when(count > 1, |d| d.child(count.to_string())),
+                    )
+                })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered {
                         this.active = ix;

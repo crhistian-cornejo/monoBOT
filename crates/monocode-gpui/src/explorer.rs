@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, KeyDownEvent, ListAlignment, ListState,
     MouseButton, MouseDownEvent, Point, PromptLevel, Role, SharedString, StyleRefinement,
-    Subscription, Window, actions, div, list, prelude::*, px, rgb,
+    Subscription, Window, actions, div, list, prelude::*, px,
 };
 use monocode_core::files::{self, DirEntry, NameIssueKind, Severity};
 use std::{
@@ -1371,8 +1371,8 @@ impl Explorer {
                 };
                 let git_color: Option<Hsla> = status.and_then(|s| match s.as_str() {
                     "modified" => Some(crate::theme::warning()),
-                    "added" | "untracked" => Some(rgb(DIFF_ADD).into()),
-                    "deleted" => Some(rgb(DIFF_DEL).into()),
+                    "added" | "untracked" => Some(crate::theme::diff_foreground(true)),
+                    "deleted" => Some(crate::theme::diff_foreground(false)),
                     _ => None,
                 });
                 let path = entry.path.clone();

@@ -238,7 +238,7 @@ impl Shell {
             .collect();
         let cwd = self.working_copy().to_owned();
         let store = self.store.clone();
-        let projects = self.workspace.projects.clone();
+        let projects = self.workspace.projects_by_mru();
         let recent = self
             .workspace
             .recent_files

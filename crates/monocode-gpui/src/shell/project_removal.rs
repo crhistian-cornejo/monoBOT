@@ -68,6 +68,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.leave_project(path, window, cx);
+        self.workspace.project_mru.retain(|p| p != path);
         self.workspace.archived_projects.retain(|p| p != path);
         self.workspace.archived_projects.insert(0, path.to_owned());
         self.persist(cx);
@@ -114,6 +115,7 @@ impl Shell {
     fn delete_project(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let sessions = self.project_sessions(path);
         self.leave_project(path, window, cx);
+        self.workspace.project_mru.retain(|p| p != path);
         self.workspace.archived_projects.retain(|p| p != path);
         self.workspace.project_rail_assignments.remove(path);
         self.workspace.project_appearance.remove(path);

@@ -1,7 +1,7 @@
 //! Compact semantic tool captions with clickable file targets.
 use super::{TranscriptView, tasks};
 use crate::theme::*;
-use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, Role, div, prelude::*, px};
 use monocode_core::tool::edit_preview::EditPreview;
 use monocode_core::tool::{CommandStep, ToolCall, ToolState};
 use std::sync::Arc;
@@ -115,7 +115,8 @@ fn diff_block(
     state: &ToolState,
     path: Option<String>,
 ) -> gpui::Div {
-    use crate::right_panel::{DIFF_ADD, DIFF_DEL};
+    let add_ink = crate::theme::diff_foreground(true);
+    let del_ink = crate::theme::diff_foreground(false);
     use monocode_core::diff::LineKind;
     let more = preview.lines.len().saturating_sub(DIFF_LINES) + preview.hidden;
     div()
@@ -147,14 +148,14 @@ fn diff_block(
                 .when(preview.additions > 0, |d| {
                     d.child(
                         div()
-                            .text_color(rgb(DIFF_ADD))
+                            .text_color(add_ink)
                             .child(format!("+{}", preview.additions)),
                     )
                 })
                 .when(preview.deletions > 0, |d| {
                     d.child(
                         div()
-                            .text_color(rgb(DIFF_DEL))
+                            .text_color(del_ink)
                             .child(format!("−{}", preview.deletions)),
                     )
                 }),
@@ -167,8 +168,8 @@ fn diff_block(
                 .line_height(px(18.))
                 .children(preview.lines.iter().take(DIFF_LINES).map(|line| {
                     let (mark, ink) = match line.kind {
-                        LineKind::Add => ("+", Some(rgb(DIFF_ADD))),
-                        LineKind::Del => ("−", Some(rgb(DIFF_DEL))),
+                        LineKind::Add => ("+", Some(add_ink)),
+                        LineKind::Del => ("−", Some(del_ink)),
                         LineKind::Hunk => ("", None),
                         LineKind::Context => (" ", None),
                     };
@@ -177,12 +178,12 @@ fn diff_block(
                         .flex()
                         .min_w_0()
                         .px_2()
-                        .when_some(ink, |d, ink| d.bg(gpui::Hsla::from(ink).opacity(0.08)))
+                        .when_some(ink, |d, ink| d.bg(ink.opacity(0.08)))
                         .child(
                             div()
                                 .w(px(14.))
                                 .flex_shrink_0()
-                                .text_color(ink.map_or(content(0.3), Into::into))
+                                .text_color(ink.unwrap_or_else(|| content(0.3)))
                                 .child(mark),
                         )
                         .child(

@@ -10,6 +10,70 @@ pub const CONTEXT_DEFAULT: usize = 3;
 /// lineDiff.ts's line pass budget.
 const LINE_PASS_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Returns `"Lockfile"` or `"Generated"` for dependency lockfiles and common
+/// build-generated artifacts so diff reviews can fold them and omit them from
+/// human-written line totals.
+pub fn generated_tag(path: &str) -> Option<&'static str> {
+    let normalized = path.replace('\\', "/");
+    let name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    let lower = name.to_ascii_lowercase();
+    const LOCKFILES: &[&str] = &[
+        "cargo.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "podfile.lock",
+        "gemfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "composer.lock",
+        "go.sum",
+        "flake.lock",
+        "mix.lock",
+        "pubspec.lock",
+        "gradle.lockfile",
+        "packages.lock.json",
+    ];
+    if LOCKFILES.contains(&lower.as_str()) {
+        return Some("Lockfile");
+    }
+    const GENERATED_SUFFIXES: &[&str] = &[
+        ".min.js",
+        ".min.mjs",
+        ".min.cjs",
+        ".min.css",
+        ".bundle.js",
+        ".pb.go",
+        ".pb.rs",
+        ".pb.cc",
+        ".pb.h",
+        ".pb.ts",
+        ".g.dart",
+        ".freezed.dart",
+        ".generated.ts",
+        ".generated.tsx",
+        ".generated.js",
+        ".generated.rs",
+        ".generated.swift",
+        ".gen.go",
+        ".snap",
+    ];
+    if GENERATED_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Some("Generated");
+    }
+    None
+}
+
+pub fn is_generated_or_lockfile(path: &str) -> bool {
+    generated_tag(path).is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LineKind {
     Add,
@@ -643,6 +707,18 @@ mod tests {
         assert_eq!(visual_columns("ab\tc"), 5);
         assert_eq!(visual_columns("漢字"), 4);
         assert_eq!(visual_columns("e\u{301}"), 1);
+    }
+    #[test]
+    fn detects_lockfiles_and_generated_artifacts() {
+        assert_eq!(generated_tag("Cargo.lock"), Some("Lockfile"));
+        assert_eq!(generated_tag("mobile/pnpm-lock.yaml"), Some("Lockfile"));
+        assert_eq!(generated_tag(r"mobile\ios\Podfile.lock"), Some("Lockfile"));
+        assert_eq!(generated_tag("dist/app.min.js"), Some("Generated"));
+        assert_eq!(generated_tag("proto/api.pb.go"), Some("Generated"));
+        assert_eq!(generated_tag("tests/ui.snap"), Some("Generated"));
+        assert!(is_generated_or_lockfile("bun.lock"));
+        assert!(!is_generated_or_lockfile("src/main.rs"));
+        assert!(!is_generated_or_lockfile("Cargo.toml"));
     }
     #[test]
     fn large_files_diff_quickly_with_local_chunks() {

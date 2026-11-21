@@ -85,8 +85,8 @@ fn a_workflow_reads_as_phases_with_their_agents_and_latest_steps() {
     assert_eq!(find.agents[0].summary.as_deref(), Some("Done"));
     assert_eq!(find.agents[1].summary.as_deref(), Some("3 findings"));
     assert_eq!(
-        find.agents[0].last,
-        Some(Step {
+        find.agents[0].last(),
+        Some(&Step {
             tool: Some("Read".into()),
             text: "lib.rs".into()
         })
@@ -95,12 +95,19 @@ fn a_workflow_reads_as_phases_with_their_agents_and_latest_steps() {
     assert_eq!(verify.state, State::Running);
     assert_eq!(verify.model.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(
-        verify.last,
-        Some(Step {
-            tool: Some("Bash".into()),
-            text: "cargo test -p core".into()
-        })
+        verify.recent,
+        [
+            Step {
+                tool: None,
+                text: "Checking the first finding".into()
+            },
+            Step {
+                tool: Some("Bash".into()),
+                text: "cargo test -p core".into()
+            }
+        ]
     );
+    assert_eq!((verify.tools, find.agents[0].tools), (1, 1));
     assert_eq!(verify.started_at, iso_ms("2026-11-11T14:00:00.000Z"));
     assert_eq!(run.phases[2].state(), None);
     assert_eq!(run.state(), State::Running);
@@ -140,8 +147,8 @@ fn plain_subagents_finish_by_their_meta_and_rescans_reuse_unchanged_files() {
     assert_eq!(x.state, State::Done);
     assert_eq!(x.model.as_deref(), Some("sonnet"));
     assert_eq!(
-        x.last,
-        Some(Step {
+        x.last(),
+        Some(&Step {
             tool: None,
             text: "All ported.".into()
         })
@@ -166,4 +173,35 @@ fn timestamps_and_tool_inputs_read_as_one_line() {
     );
     assert_eq!(tool_text("Other", &json!({})), "");
     assert_eq!(clip("abcdef", 4), "abc…");
+}
+
+#[test]
+fn tool_calls_count_only_appended_whole_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-z.jsonl");
+    let call = |name: &str| {
+        assistant(
+            "m",
+            json!([{"type":"tool_use","name":name,"input":{"command":"ls"}}]),
+        )
+    };
+    let quoted = json!({"type":"user","message":{"content":[{"type":"tool_result",
+        "content":"{\"type\":\"assistant\",\"type\":\"tool_use\"}"}]}});
+    write(&path, &lines(&[call("Bash"), quoted]));
+    let mut scanner = Scanner::default();
+    assert_eq!(scanner.transcript(&path).tools, 1);
+
+    // A line still being written waits for its newline.
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&lines(&[call("Read")]));
+    text.push_str(r#"{"type":"assistant","message":{"content":[{"type":"tool_use""#);
+    fs::write(&path, &text).unwrap();
+    let cached = scanner.transcript(&path);
+    assert_eq!(cached.tools, 2);
+    assert_eq!(cached.recent.len(), 2);
+    assert_eq!(cached.recent[1].tool.as_deref(), Some("Read"));
+
+    // A rewritten, shorter file is counted from the start.
+    write(&path, &lines(&[call("Grep")]));
+    assert_eq!(scanner.transcript(&path).tools, 1);
 }

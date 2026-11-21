@@ -7,7 +7,7 @@ use crate::{
     file_icons::file_type_icon,
     input::{self, Input},
     popover::{AnchorSlot, Side, popover},
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, stroke, tabular},
+    right_panel::{format_integer, stroke, tabular},
     syntax::{HighlightRequest, HighlightSpan},
     theme::*,
 };
@@ -280,6 +280,7 @@ pub(crate) struct DiffView {
     files: Vec<DiffFile>,
     by_id: HashMap<SharedString, usize>,
     open: HashSet<SharedString>,
+    reviewed: HashSet<SharedString>,
     known: HashSet<SharedString>,
     bodies: HashMap<SharedString, Body>,
     rows: Vec<Row>,
@@ -334,6 +335,7 @@ impl DiffView {
             files: Vec::new(),
             by_id: HashMap::new(),
             open: HashSet::new(),
+            reviewed: HashSet::new(),
             known: HashSet::new(),
             bodies: HashMap::new(),
             rows: Vec::new(),
@@ -378,9 +380,10 @@ impl DiffView {
         }
         let ids: HashSet<SharedString> = files.iter().map(|f| f.id.clone()).collect();
         self.open.retain(|id| ids.contains(id));
-        for id in &ids {
-            if !self.known.contains(id) {
-                self.open.insert(id.clone());
+        self.reviewed.retain(|id| ids.contains(id));
+        for file in &files {
+            if !self.known.contains(&file.id) && !diff::is_generated_or_lockfile(&file.path) {
+                self.open.insert(file.id.clone());
             }
         }
         self.known = ids;
@@ -668,6 +671,16 @@ impl DiffView {
         }
         self.rebuild(cx);
     }
+    fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
+        let id = self.files[file].id.clone();
+        if self.reviewed.remove(&id) {
+            self.open.insert(id);
+        } else {
+            self.reviewed.insert(id.clone());
+            self.open.remove(&id);
+        }
+        self.rebuild(cx);
+    }
 
     fn gutter_width(&self) -> f32 {
         self.number_width * 2. + 24. + 3.
@@ -853,10 +866,17 @@ impl DiffView {
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.file_count.unwrap_or(self.files.len());
         let (additions, deletions) = self.totals.unwrap_or_else(|| {
+            let has_non_generated = self
+                .files
+                .iter()
+                .any(|f| !diff::is_generated_or_lockfile(&f.path));
             self.files
                 .iter()
+                .filter(|f| !has_non_generated || !diff::is_generated_or_lockfile(&f.path))
                 .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions))
         });
+        let reviewed = self.reviewed.len();
+        let all_reviewed = !self.files.is_empty() && reviewed >= self.files.len();
         let current = self.current_hunk();
         let total = self.hunks.len();
         let position = if total > 0 {
@@ -893,6 +913,20 @@ impl DiffView {
                     }),
             )
             .child(diff_counts(additions, deletions))
+            .when(reviewed > 0, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .font_features(tabular())
+                        .text_color(if all_reviewed {
+                            success()
+                        } else {
+                            content(0.5)
+                        })
+                        .child(format!("{reviewed}/{} reviewed", self.files.len())),
+                )
+            })
             .child(
                 div()
                     .ml_auto()
@@ -950,6 +984,9 @@ impl DiffView {
     fn file_header(&self, file: usize, sticky: bool, cx: &mut Context<Self>) -> AnyElement {
         let f = &self.files[file];
         let expanded = self.open.contains(&f.id);
+        let reviewed = self.reviewed.contains(&f.id);
+        let generated_tag = diff::generated_tag(&f.path);
+        let muted = reviewed || generated_tag.is_some();
         let busy = self.busy_id.as_ref() == Some(&f.id);
         let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_owned();
         let directory = f
@@ -1004,7 +1041,7 @@ impl DiffView {
                             .truncate()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(content(0.9))
+                            .text_color(content(if muted { 0.5 } else { 0.9 }))
                             .child(if directory.is_empty() {
                                 f.label.clone()
                             } else {
@@ -1017,13 +1054,75 @@ impl DiffView {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(11.))
-                                .text_color(content(0.4))
+                                .text_color(content(if muted { 0.3 } else { 0.4 }))
                                 .child(directory),
+                        )
+                    })
+                    .when_some(generated_tag, |d, tag| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(content(0.06))
+                                .text_size(px(10.))
+                                .text_color(content(0.45))
+                                .child(tag),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(file, cx))),
             )
             .child(diff_counts(f.additions, f.deletions))
+            .child(
+                div()
+                    .id(("diff-file-reviewed", file * 2 + usize::from(sticky)))
+                    .debug_selector(move || {
+                        format!(
+                            "diff-file-reviewed-{file}{}",
+                            if sticky { "-sticky" } else { "" }
+                        )
+                    })
+                    .role(Role::CheckBox)
+                    .aria_label(SharedString::from(format!("Reviewed {}", f.label)))
+                    .aria_selected(reviewed)
+                    .cursor_pointer()
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded_md()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(11.))
+                    .when(reviewed, |d| {
+                        d.bg(success().opacity(0.14)).text_color(success())
+                    })
+                    .when(!reviewed, |d| {
+                        d.text_color(content(0.45))
+                            .hover(|s| s.bg(content(0.06)).text_color(content(0.85)))
+                    })
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(if reviewed { success() } else { content(0.3) })
+                            .when(reviewed, |d| d.bg(success()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(reviewed, |d| {
+                                d.child(icon("check", 9.).text_color(background_base()))
+                            }),
+                    )
+                    .child("Viewed")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_reviewed(file, cx);
+                    })),
+            )
             .when(f.can_discard, |d| {
                 d.child(
                     tool_button(("discard-file", file), "Discard file", "undo", !busy).when(
@@ -1113,9 +1212,9 @@ impl DiffView {
                 };
                 let (added, removed) = (l.kind == LineKind::Add, l.kind == LineKind::Del);
                 let ink: Option<Hsla> = if added {
-                    Some(rgb(DIFF_ADD).into())
+                    Some(diff_foreground(true))
                 } else if removed {
-                    Some(rgb(DIFF_DEL).into())
+                    Some(diff_foreground(false))
                 } else {
                     None
                 };
@@ -1415,14 +1514,14 @@ pub(crate) fn diff_counts(additions: u32, deletions: u32) -> AnyElement {
         .when(additions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(diff_foreground(true))
                     .child(format!("+{}", format_integer(additions as i64))),
             )
         })
         .when(deletions > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(diff_foreground(false))
                     .child(format!("−{}", format_integer(deletions as i64))),
             )
         })
@@ -1953,5 +2052,50 @@ mod tests {
             RowKind::Notice(t) if t.as_ref() == "Binary file changed")
         );
         assert_eq!(expand_tabs("\tab\tc"), "    ab  c");
+    }
+    #[gpui::test]
+    fn reviewed_checkbox_collapses_file_and_lockfiles_start_collapsed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(DiffView::new))
+                .unwrap()
+        });
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(visual, |view, _, cx| {
+                view.set_files(
+                    vec![
+                        file("src/main.rs", "one\n", "two\n"),
+                        file("Cargo.lock", "a\nb\nc\n", "x\ny\nz\n"),
+                    ],
+                    cx,
+                );
+                assert!(view.open.contains("src/main.rs"));
+                assert!(
+                    !view.open.contains("Cargo.lock"),
+                    "lockfiles start collapsed by default"
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let reviewed = visual.debug_bounds("diff-file-reviewed-0").unwrap();
+        visual.simulate_click(reviewed.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(view.reviewed.contains("src/main.rs"));
+                assert!(!view.open.contains("src/main.rs"));
+            })
+            .unwrap();
+        let reviewed = visual.debug_bounds("diff-file-reviewed-0").unwrap();
+        visual.simulate_click(reviewed.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |view, _, _| {
+                assert!(!view.reviewed.contains("src/main.rs"));
+                assert!(view.open.contains("src/main.rs"));
+            })
+            .unwrap();
     }
 }

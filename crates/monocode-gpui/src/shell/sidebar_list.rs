@@ -413,9 +413,15 @@ impl Shell {
                 _ => None,
             })
             .collect();
-        let [working, done, _] = sections(&loose, |id| self.sidebar_section(id, cx));
-        let lifted: HashSet<i64> = working.1.iter().chain(&done.1).copied().collect();
-        for (section, ids) in [working, done] {
+        let [needs_you, working, done, _] = sections(&loose, |id| self.sidebar_section(id, cx));
+        let lifted: HashSet<i64> = needs_you
+            .1
+            .iter()
+            .chain(&working.1)
+            .chain(&done.1)
+            .copied()
+            .collect();
+        for (section, ids) in [needs_you, working, done] {
             if ids.is_empty() {
                 continue;
             }

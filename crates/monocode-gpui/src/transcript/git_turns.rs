@@ -3,7 +3,7 @@
 //! it ran leads its Markdown reply.
 use super::*;
 use crate::conversation::git_actions::GitAction;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
+use crate::right_panel::{format_integer, tabular};
 use gpui::{AnyElement, Div};
 use monocode_core::git::{
     CommitFile,
@@ -98,12 +98,12 @@ pub(super) fn counts(additions: u64, deletions: u64) -> Div {
         .font_features(tabular())
         .child(
             div()
-                .text_color(rgb(DIFF_ADD))
+                .text_color(diff_foreground(true))
                 .child(format!("+{}", format_integer(additions as i64))),
         )
         .child(
             div()
-                .text_color(rgb(DIFF_DEL))
+                .text_color(diff_foreground(false))
                 .child(format!("-{}", format_integer(deletions as i64))),
         )
 }
@@ -250,9 +250,7 @@ impl TranscriptView {
                     .cursor_pointer()
                     .hover(|s| s.bg(content(0.1)).text_color(content(1.)))
                     .child(if copied {
-                        icon("check", 11.)
-                            .text_color(rgb(DIFF_ADD))
-                            .into_any_element()
+                        icon("check", 11.).text_color(success()).into_any_element()
                     } else {
                         div().child(commit.hash.clone()).into_any_element()
                     })

@@ -43,6 +43,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         fixed: false,
     },
     Binding {
+        command: "Project: Switch",
+        keys: "⌘⇧O",
+        when: "Always",
+        fixed: false,
+    },
+    Binding {
         command: "App: Open Project",
         keys: "⌘O",
         when: "Always",
@@ -197,6 +203,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         keys: "Esc",
         when: "sessionBusy && !terminalFocus",
         fixed: true,
+    },
+    Binding {
+        command: "Session: Next Needing Attention",
+        keys: "⌘⇧U",
+        when: "Always",
+        fixed: false,
     },
     Binding {
         command: "Session: Previous",

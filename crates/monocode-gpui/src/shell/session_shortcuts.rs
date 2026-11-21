@@ -14,6 +14,7 @@ impl Shell {
             || self.app_search.is_some()
             || self.mono_active(cx)
             || self.quick_open.is_some()
+            || self.project_switcher.is_some()
             || self.image_lightbox.is_some()
             || self.menu.is_some()
             || self.renaming.is_some()

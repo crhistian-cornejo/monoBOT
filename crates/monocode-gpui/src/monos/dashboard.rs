@@ -2,7 +2,7 @@
 //! contributions as a dithered calendar, today's numbers, what runs next and
 //! what it made today.
 use super::*;
-use crate::right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular};
+use crate::right_panel::{format_integer, tabular};
 use crate::runtime::{Database, locked};
 use crate::visuals::dither::{
     Align, CELL, Grid, Label, Motion, glow, hoverable, inked, pointer, readout,
@@ -722,12 +722,12 @@ impl Monos {
             .font_features(tabular())
             .child(
                 div()
-                    .text_color(rgb(DIFF_ADD))
+                    .text_color(diff_foreground(true))
                     .child(format!("+{}", format_integer(today_stats.additions as i64))),
             )
             .child(
                 div()
-                    .text_color(rgb(DIFF_DEL))
+                    .text_color(diff_foreground(false))
                     .child(format!("−{}", format_integer(today_stats.deletions as i64))),
             );
         let today_tiles = section("Today")

@@ -1,18 +1,27 @@
 //! The Agents tab: what the Claude chat in view has running beside it, live.
-//! Each workflow run with its phases and their agents, then the subagents it
-//! started on its own, each with its state, time and latest step. Claude
+//! Each workflow run as a card with a progress bar and its phases, then the
+//! subagents it started on its own, working ones first and finished ones
+//! folded. Every agent shows its state (the dots wave while it works), its
+//! clock, what it does now or what it reported, its model and tool count,
+//! and opens to its latest steps. Claude
 //! streams none of this, so the pane polls `monocode_core::claude_runs` on a
 //! background thread: every 1.5 s while on screen, every 6 s otherwise (only
 //! to know whether the tab should be there).
-use crate::{conversation::Conversation, right_panel::stroke, swarm::live_color, theme::*};
-use gpui::{
-    AnyElement, App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Role, SharedString,
-    Task, WeakEntity, Window, div, prelude::*, px,
+use crate::{
+    conversation::Conversation,
+    right_panel::stroke,
+    session_mark::{self, SessionMark},
+    swarm::live_color,
+    theme::*,
 };
-use monocode_core::claude_runs::{Agent, Phase, Run, Scanner, Snapshot, State};
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Role,
+    SharedString, Task, WeakEntity, Window, div, prelude::*, px,
+};
+use monocode_core::claude_runs::{Agent, Phase, Run, Scanner, Snapshot, State, Step};
 use monocode_core::provider::Kind;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,6 +43,9 @@ pub(crate) struct AgentsPane {
     /// Runs whose open/closed state the user flipped from the default
     /// (running runs open, finished ones closed).
     toggled: HashSet<String>,
+    /// The dots of each mark that works, keyed like `toggled`: each its own
+    /// small view, so the clock repaints the dots and not the pane.
+    dots: HashMap<String, Entity<SessionMark>>,
     poll: Option<Task<()>>,
     focus: FocusHandle,
 }
@@ -54,6 +66,7 @@ impl AgentsPane {
             scanner: Arc::default(),
             dir: None,
             toggled: HashSet::new(),
+            dots: HashMap::new(),
             poll: None,
             focus: cx.focus_handle(),
         }
@@ -167,14 +180,81 @@ impl AgentsPane {
         if had != self.has_agents() {
             cx.emit(AgentsChanged);
         }
+        self.sync_dots(cx);
     }
 
-    fn open(&self, run: &Run) -> bool {
-        (run.state() == State::Running) != self.toggled.contains(&run.id)
+    /// One dots view for each mark that works now, and none for the rest.
+    fn sync_dots(&mut self, cx: &mut Context<Self>) {
+        let mut live: Vec<String> = Vec::new();
+        if self.snapshot.running() > 0 {
+            live.push(LIVE.into());
+        }
+        for run in &self.snapshot.runs {
+            if run.state().active() {
+                live.push(format!("run:{}", run.id));
+            }
+            for phase in &run.phases {
+                if phase.state() == Some(State::Running) {
+                    live.push(format!("phase:{}/{}", run.id, phase.title));
+                }
+            }
+        }
+        live.extend(
+            self.all_agents()
+                .filter(|a| a.state.active())
+                .map(|a| format!("agent:{}", a.id)),
+        );
+        self.dots.retain(|key, _| live.contains(key));
+        for key in live {
+            self.dots.entry(key).or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut mark = SessionMark::new("claude".into());
+                    mark.set("claude", session_mark::State::Working, cx);
+                    mark.set_size(MARK, cx);
+                    mark
+                })
+            });
+        }
     }
 
+    /// The dots wave while it works, then a check, a cross or a still ring.
+    fn mark(&self, key: &str, state: State) -> gpui::Div {
+        mark_slot(match state {
+            State::Running => match self.dots.get(key) {
+                Some(dots) => dots.clone().into_any_element(),
+                None => session_mark::spinner(SharedString::from(format!("agents-dots-{key}")))
+                    .into_any_element(),
+            },
+            State::Done => session_mark::done_check(13.).into_any_element(),
+            State::Failed => icon("circle-x", 13.)
+                .text_color(crate::theme::danger())
+                .into_any_element(),
+            State::Stopped => div()
+                .size(px(7.))
+                .rounded_full()
+                .border_1()
+                .border_color(content(0.35))
+                .into_any_element(),
+        })
+    }
+
+    /// Whether fold `key` is open: `default` unless the user flipped it.
+    fn open(&self, key: &str, default: bool) -> bool {
+        default != self.toggled.contains(key)
+    }
+
+    fn flip(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.toggled.remove(key) {
+            self.toggled.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// `Agents`, then how many work and how many finished, the dots turning
+    /// while any works.
     fn header(&self) -> AnyElement {
         let running = self.snapshot.running();
+        let settled = self.all_agents().filter(|a| !a.state.active()).count();
         div()
             .id("agents-header")
             .flex_shrink_0()
@@ -202,30 +282,51 @@ impl AgentsPane {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(6.))
                     .text_size(px(11.5))
+                    .font_features(crate::right_panel::tabular())
                     .text_color(content(0.6))
-                    .child(div().size(px(6.)).rounded_full().bg(if running > 0 {
-                        live_color()
-                    } else {
-                        content(0.3)
-                    }))
-                    .child(if running > 0 {
-                        format!("{running} running")
-                    } else {
-                        "Idle".into()
-                    }),
+                    .when(running > 0, |d| {
+                        d.child(self.mark(LIVE, State::Running))
+                            .child(format!("{running} running"))
+                    })
+                    .when(running > 0 && settled > 0, |d| {
+                        d.child(div().text_color(content(0.3)).child("·"))
+                    })
+                    .when(settled > 0, |d| {
+                        d.child(
+                            div()
+                                .text_color(content(if running > 0 { 0.4 } else { 0.6 }))
+                                .child(format!("{settled} finished")),
+                        )
+                    })
+                    .when(running == 0 && settled == 0, |d| d.child("Idle")),
             )
             .into_any_element()
     }
 
+    fn all_agents(&self) -> impl Iterator<Item = &Agent> {
+        self.snapshot
+            .runs
+            .iter()
+            .flat_map(Run::agents)
+            .chain(&self.snapshot.agents)
+    }
+
+    /// A workflow run: its mark, name and clock, a bar of how its agents
+    /// stand, then its phases, each folding its agents.
     fn run_card(&self, run: &Run, now: u64, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.open(run);
+        let key = format!("run:{}", run.id);
         let state = run.state();
-        let total = run.agents().count();
-        let done = run.agents().filter(|a| a.state == State::Done).count();
-        let started = run.agents().filter_map(|a| a.started_at).min();
-        let toggle = run.id.clone();
+        let open = self.open(&key, state.active());
+        let agents: Vec<&Agent> = run.agents().collect();
+        let settled = agents.iter().filter(|a| !a.state.active()).count();
+        let clock = span(agents.iter().copied(), state.active(), now);
+        let current = run
+            .phases
+            .iter()
+            .position(|p| p.state() == Some(State::Running))
+            .or_else(|| run.phases.iter().rposition(|p| p.state().is_some()));
         let header = div()
             .id(SharedString::from(format!("agents-run-{}", run.id)))
             .debug_selector({
@@ -236,74 +337,75 @@ impl AgentsPane {
             .aria_label(format!("Workflow {}", run.name))
             .aria_expanded(open)
             .cursor_pointer()
-            .px_2p5()
-            .py_2()
+            .px_3()
+            .pt_2p5()
+            .pb_2()
             .flex()
-            .items_start()
-            .gap_2()
-            .hover(|s| s.bg(content(0.03)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.toggled.remove(&toggle) {
-                    this.toggled.insert(toggle.clone());
-                }
-                cx.notify();
-            }))
-            .child(div().pt(px(2.)).text_color(content(0.45)).child(icon(
-                if open { "chevron-down-2" } else { "chevron-up" },
-                12.,
-            )))
+            .flex_col()
+            .gap(px(6.))
+            .hover(|s| s.bg(content(0.025)))
+            .on_click({
+                let key = key.clone();
+                cx.listener(move |this, _, _, cx| this.flip(&key, cx))
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.mark(&key, state))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(0.94))
+                            .child(run.name.clone()),
+                    )
+                    .when_some(clock, |d, clock| d.child(clock_label(clock)))
+                    .child(chevron(open)),
+            )
+            .when_some(run.description.clone(), |d, description| {
+                d.child(
+                    div()
+                        .pl(px(MARK + 8.))
+                        .text_size(px(11.5))
+                        .text_color(content(0.5))
+                        .line_clamp(2)
+                        .child(description),
+                )
+            })
+            .child(
+                div()
+                    .pl(px(MARK + 8.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(5.))
+                    .child(progress(&agents))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(content(0.92))
-                                    .child(run.name.clone()),
-                            )
-                            .child(state_chip(state)),
-                    )
-                    .when_some(run.description.clone(), |d, description| {
-                        d.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(content(0.5))
-                                .line_clamp(2)
-                                .child(description),
-                        )
-                    })
-                    .child(
-                        div()
+                            .gap_1()
                             .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(format!(
-                                "{done}/{total} agents · {} phases{}",
-                                run.phases.len(),
-                                started
-                                    .map(|at| {
-                                        let end = if state.active() { now } else { run.updated_at };
-                                        format!(" · {}", elapsed(end.saturating_sub(at)))
-                                    })
-                                    .unwrap_or_default()
-                            )),
+                            .font_features(crate::right_panel::tabular())
+                            .text_color(content(0.42))
+                            .child(format!("{settled}/{} agents", agents.len()))
+                            .when_some(current, |d, at| {
+                                d.child("·").child(div().min_w_0().truncate().child(format!(
+                                    "Phase {} of {}: {}",
+                                    at + 1,
+                                    run.phases.len(),
+                                    run.phases[at].title
+                                )))
+                            }),
                     ),
             );
         div()
             .flex_shrink_0()
-            .rounded(px(8.))
+            .rounded(px(10.))
             .border_1()
             .border_color(content(0.07))
             .bg(content(0.02))
@@ -317,135 +419,430 @@ impl AgentsPane {
                         .py_1()
                         .flex()
                         .flex_col()
-                        .children(run.phases.iter().map(|phase| phase_block(phase, now))),
+                        .children(
+                            run.phases
+                                .iter()
+                                .map(|phase| self.phase_block(run, phase, now, cx)),
+                        ),
                 )
+            })
+            .into_any_element()
+    }
+
+    fn phase_block(
+        &self,
+        run: &Run,
+        phase: &Phase,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = phase.state();
+        let key = format!("phase:{}/{}", run.id, phase.title);
+        let open = !phase.agents.is_empty() && self.open(&key, state == Some(State::Running));
+        let settled = phase.agents.iter().filter(|a| !a.state.active()).count();
+        let clock = span(phase.agents.iter(), state == Some(State::Running), now);
+        let id = SharedString::from(format!("agents-phase-{}-{}", run.id, phase.title));
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(id.clone())
+                    .debug_selector({
+                        let id = id.clone();
+                        move || id.to_string()
+                    })
+                    .role(Role::Button)
+                    .aria_label(format!("Phase {}", phase.title))
+                    .aria_expanded(open)
+                    .when(!phase.agents.is_empty(), |d| {
+                        let key = key.clone();
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(content(0.025)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.flip(&key, cx)))
+                    })
+                    .px_3()
+                    .py(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(match state {
+                        Some(state) => self.mark(&key, state),
+                        None => mark_slot(
+                            icon("circle-dashed-hi", 12.)
+                                .text_color(content(0.28))
+                                .into_any_element(),
+                        ),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(match state {
+                                Some(State::Running) => 0.9,
+                                Some(_) => 0.7,
+                                None => 0.38,
+                            }))
+                            .child(phase.title.clone()),
+                    )
+                    .when(!phase.agents.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .font_features(crate::right_panel::tabular())
+                                .text_color(content(0.4))
+                                .child(format!("{settled}/{}", phase.agents.len())),
+                        )
+                    })
+                    .when_some(clock, |d, clock| d.child(clock_label(clock)))
+                    .when(!phase.agents.is_empty(), |d| d.child(chevron(open)))
+                    .when(phase.agents.is_empty(), |d| d.child(div().w(px(12.)))),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .ml(px(12. + MARK / 2.))
+                        .pl(px(4.))
+                        .border_l_1()
+                        .border_color(content(0.07))
+                        .flex()
+                        .flex_col()
+                        .children(
+                            phase
+                                .agents
+                                .iter()
+                                .map(|agent| self.agent_row(agent, now, cx)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// One agent, like a line of the transcript's work: its mark (the dots
+    /// while it works), its name and clock, what it does now or what it
+    /// reported, and its model and tool count. A click opens its latest
+    /// steps.
+    fn agent_row(&self, agent: &Agent, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("agent:{}", agent.id);
+        let open = self.open(&key, false);
+        let can_open = !agent.recent.is_empty();
+        let end = if agent.state.active() {
+            now
+        } else {
+            agent.updated_at
+        };
+        let detail = detail_line(agent);
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(model) = &agent.model {
+            meta.push(crate::pickers::model_name(Kind::Claude, Some(model)).to_string());
+        }
+        if agent.tools > 0 {
+            meta.push(format!(
+                "{} tool{}",
+                agent.tools,
+                if agent.tools == 1 { "" } else { "s" }
+            ));
+        }
+        if !agent.state.active() {
+            meta.push(state_label(agent.state).into());
+        }
+        div()
+            .id(SharedString::from(format!("agents-agent-{}", agent.id)))
+            .debug_selector({
+                let id = agent.id.clone();
+                move || format!("agents-agent-{id}")
+            })
+            .role(Role::Button)
+            .aria_label(format!("{}: {}", agent.label, state_label(agent.state)))
+            .aria_expanded(open)
+            .mx_1()
+            .px_2()
+            .py(px(7.))
+            .rounded(px(7.))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .when(can_open, |d| {
+                let key = key.clone();
+                d.cursor_pointer()
+                    .hover(|s| s.bg(content(0.035)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.flip(&key, cx)))
+            })
+            .when(open, |d| d.bg(content(0.025)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.mark(&key, agent.state))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(if agent.state.active() { 0.94 } else { 0.72 }))
+                            .child(agent.label.clone()),
+                    )
+                    .when_some(agent.started_at, |d, at| {
+                        d.child(clock_label(end.saturating_sub(at)))
+                    })
+                    .when(can_open, |d| d.child(chevron(open))),
+            )
+            .when_some(detail, |d, detail| d.child(indented(detail)))
+            .when(!meta.is_empty(), |d| {
+                d.child(indented(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .font_features(crate::right_panel::tabular())
+                        .text_color(content(0.34))
+                        .child(meta.join(" · "))
+                        .into_any_element(),
+                ))
+            })
+            .when(open, |d| d.child(indented(work_log(agent))))
+            .into_any_element()
+    }
+
+    /// A section's label and count; `fold` makes it a toggle.
+    fn section(
+        &self,
+        label: &'static str,
+        count: usize,
+        fold: Option<(&'static str, bool)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        section_label(label)
+            .id(SharedString::from(format!("agents-section-{label}")))
+            .debug_selector(move || format!("agents-section-{label}"))
+            .px_2()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .font_features(crate::right_panel::tabular())
+                    .text_color(content(0.35))
+                    .child(count.to_string()),
+            )
+            .when_some(fold, |d, (key, open)| {
+                d.role(Role::Button)
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(content(0.025)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.flip(key, cx)))
+                    .child(chevron(open))
             })
             .into_any_element()
     }
 }
 
-fn phase_block(phase: &Phase, now: u64) -> AnyElement {
-    let state = phase.state();
-    let done = phase
-        .agents
-        .iter()
-        .filter(|a| a.state == State::Done)
-        .count();
+/// The side of the slot a row's state mark sits in.
+const MARK: f32 = 14.;
+
+fn mark_slot(child: AnyElement) -> gpui::Div {
     div()
+        .flex_shrink_0()
+        .size(px(MARK))
         .flex()
-        .flex_col()
-        .child(
+        .items_center()
+        .justify_center()
+        .child(child)
+}
+
+fn chevron(open: bool) -> AnyElement {
+    icon(
+        if open {
+            "chevron-down-2"
+        } else {
+            "chevron-right"
+        },
+        11.,
+    )
+    .text_color(content(0.3))
+    .into_any_element()
+}
+
+fn clock_label(ms: u64) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .text_size(px(11.))
+        .font_features(crate::right_panel::tabular())
+        .text_color(content(0.42))
+        .child(elapsed(ms))
+        .into_any_element()
+}
+
+/// Under the name, past the mark.
+fn indented(child: AnyElement) -> AnyElement {
+    div()
+        .pl(px(MARK + 8.))
+        .min_w_0()
+        .child(child)
+        .into_any_element()
+}
+
+/// From the first agent's start to now while `live`, else to the last
+/// change.
+fn span<'a>(agents: impl Iterator<Item = &'a Agent> + Clone, live: bool, now: u64) -> Option<u64> {
+    let start = agents.clone().filter_map(|a| a.started_at).min()?;
+    let end = if live {
+        now
+    } else {
+        agents.map(|a| a.updated_at).max().unwrap_or(start)
+    };
+    Some(end.saturating_sub(start))
+}
+
+/// How a run's agents stand, as one bar: finished, failed, working and
+/// still to come.
+fn progress(agents: &[&Agent]) -> AnyElement {
+    let total = agents.len().max(1) as f32;
+    let count = |state: State| agents.iter().filter(|a| a.state == state).count() as f32;
+    let segment =
+        |share: f32, color: gpui::Hsla| div().h_full().w(gpui::relative(share / total)).bg(color);
+    div()
+        .h(px(3.))
+        .w_full()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(content(0.07))
+        .flex()
+        .child(segment(
+            count(State::Done),
+            crate::theme::success().opacity(0.75),
+        ))
+        .child(segment(count(State::Failed), crate::theme::danger()))
+        .child(segment(count(State::Stopped), content(0.25)))
+        .child(segment(count(State::Running), live_color().opacity(0.45)))
+        .into_any_element()
+}
+
+/// What it does now (`Bash` and its command), or what it reported.
+fn detail_line(agent: &Agent) -> Option<AnyElement> {
+    let failed = agent.state == State::Failed;
+    if !agent.state.active()
+        && let Some(summary) = agent.summary.clone()
+    {
+        return Some(
             div()
-                .px_2p5()
-                .pt_1p5()
-                .pb_0p5()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(state_glyph(state, 12.))
-                .child(
+                .text_size(px(11.5))
+                .line_clamp(2)
+                .text_color(if failed {
+                    crate::theme::danger()
+                } else {
+                    content(0.55)
+                })
+                .child(summary)
+                .into_any_element(),
+        );
+    }
+    let step = agent.last()?;
+    Some(step_line(
+        step,
+        if agent.state.active() { 0.62 } else { 0.42 },
+    ))
+}
+
+/// One step: the tool's mark and name, then its command or file in mono;
+/// narration as plain text.
+fn step_line(step: &Step, alpha: f32) -> AnyElement {
+    let row = div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .min_w_0()
+        .text_size(px(11.))
+        .child(icon(tool_glyph(step.tool.as_deref()), 11.).text_color(content(alpha * 0.75)));
+    match &step.tool {
+        Some(tool) => row
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(content(alpha))
+                    .child(tool.clone()),
+            )
+            .when(!step.text.is_empty(), |d| {
+                d.child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(content(if state.is_some() { 0.8 } else { 0.4 }))
-                        .child(phase.title.clone()),
+                        .font_family(crate::fonts::mono())
+                        .text_size(px(10.5))
+                        .text_color(content(alpha * 0.75))
+                        .child(step.text.clone()),
                 )
-                .when(!phase.agents.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(content(0.4))
-                            .child(format!("{done}/{}", phase.agents.len())),
-                    )
-                }),
-        )
-        .children(phase.agents.iter().map(|agent| agent_row(agent, now, 22.)))
-        .into_any_element()
-}
-
-fn agent_row(agent: &Agent, now: u64, indent: f32) -> AnyElement {
-    let line = match agent.state {
-        State::Done | State::Failed => agent.summary.clone().or_else(|| step_line(agent)),
-        _ => step_line(agent),
-    };
-    let end = if agent.state.active() {
-        now
-    } else {
-        agent.updated_at
-    };
-    div()
-        .id(SharedString::from(format!("agents-agent-{}", agent.id)))
-        .debug_selector({
-            let id = agent.id.clone();
-            move || format!("agents-agent-{id}")
-        })
-        .role(Role::Group)
-        .aria_label(format!("{}: {}", agent.label, state_label(agent.state)))
-        .pl(px(indent))
-        .pr_2p5()
-        .py_1()
-        .flex()
-        .items_start()
-        .gap_2()
-        .child(div().pt(px(3.)).child(state_glyph(Some(agent.state), 10.)))
-        .child(
+            }),
+        None => row.child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(content(0.85))
-                                .child(agent.label.clone()),
-                        )
-                        .when_some(agent.started_at, |d, at| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.))
-                                    .font_features(crate::right_panel::tabular())
-                                    .text_color(content(0.4))
-                                    .child(elapsed(end.saturating_sub(at))),
-                            )
-                        }),
-                )
-                .when_some(line, |d, line| {
-                    d.child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(content(0.45))
-                            .when(agent.state.active(), |d| {
-                                d.font_family(crate::fonts::mono())
-                            })
-                            .child(line),
-                    )
-                }),
-        )
+                .truncate()
+                .text_color(content(alpha * 0.85))
+                .child(step.text.clone()),
+        ),
+    }
+    .into_any_element()
+}
+
+/// Its latest steps, oldest first, on a rail; the newest reads brightest.
+fn work_log(agent: &Agent) -> AnyElement {
+    let last = agent.recent.len().saturating_sub(1);
+    div()
+        .mt_1()
+        .pl_2()
+        .border_l_1()
+        .border_color(content(0.08))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when(agent.tools > agent.recent.len(), |d| {
+            d.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(content(0.3))
+                    .child(format!(
+                        "{} earlier step{}",
+                        agent.tools - agent.recent.len(),
+                        if agent.tools - agent.recent.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    )),
+            )
+        })
+        .children(agent.recent.iter().enumerate().map(|(ix, step)| {
+            step_line(
+                step,
+                if ix == last && agent.state.active() {
+                    0.7
+                } else {
+                    0.45
+                },
+            )
+        }))
         .into_any_element()
 }
 
-/// `Bash · cargo test`, or the agent's latest sentence.
-fn step_line(agent: &Agent) -> Option<String> {
-    let step = agent.last.as_ref()?;
-    Some(match (&step.tool, step.text.is_empty()) {
-        (Some(tool), true) => tool.clone(),
-        (Some(tool), false) => format!("{tool} · {}", step.text),
-        (None, _) => step.text.clone(),
-    })
+fn tool_glyph(tool: Option<&str>) -> &'static str {
+    match tool {
+        None => "message-square",
+        Some("Bash" | "BashOutput" | "KillShell" | "PowerShell" | "Monitor") => "terminal",
+        Some("Read" | "Grep" | "Glob" | "LS" | "ToolSearch") => "search",
+        Some("WebFetch" | "WebSearch") => "globe",
+        Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit") => "pencil-line",
+        Some("Task" | "Agent") => "bot",
+        Some(_) => "sparkles",
+    }
 }
 
 fn state_label(state: State) -> &'static str {
@@ -454,53 +851,6 @@ fn state_label(state: State) -> &'static str {
         State::Done => "Done",
         State::Failed => "Failed",
         State::Stopped => "Stopped",
-    }
-}
-
-fn state_chip(state: State) -> AnyElement {
-    let color = match state {
-        State::Running => live_color(),
-        State::Failed => crate::theme::danger(),
-        _ => content(0.5),
-    };
-    div()
-        .flex_shrink_0()
-        .px_1p5()
-        .rounded(px(4.))
-        .bg(color.opacity(0.12))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(state_label(state))
-        .into_any_element()
-}
-
-/// A still mark: the clocks and the latest steps already show that it moves.
-fn state_glyph(state: Option<State>, side: f32) -> AnyElement {
-    match state {
-        Some(State::Running) => div()
-            .size(px(side))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(side * 0.6)).rounded_full().bg(live_color()))
-            .into_any_element(),
-        Some(State::Done) => icon("check", side)
-            .text_color(content(0.55))
-            .into_any_element(),
-        Some(State::Failed) => icon("circle-x", side)
-            .text_color(crate::theme::danger())
-            .into_any_element(),
-        Some(State::Stopped) => div()
-            .size(px(side))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(side * 0.5)).rounded_full().bg(content(0.3)))
-            .into_any_element(),
-        None => icon("circle-dashed-hi", side)
-            .text_color(content(0.3))
-            .into_any_element(),
     }
 }
 
@@ -516,17 +866,41 @@ fn elapsed(ms: u64) -> String {
     format!("{}h {:02}m", minutes / 60, minutes % 60)
 }
 
+/// The Finished section's fold.
+const FINISHED: &str = "section:finished";
+/// The header's dots.
+const LIVE: &str = "live";
+
 impl Render for AgentsPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = monocode_core::time::now_ms();
-        let runs: Vec<AnyElement> = self
-            .snapshot
+        let snapshot = self.snapshot.clone();
+        let runs: Vec<AnyElement> = snapshot
             .runs
-            .clone()
             .iter()
             .map(|run| self.run_card(run, now, cx))
             .collect();
-        let agents = &self.snapshot.agents;
+        let (active, finished): (Vec<&Agent>, Vec<&Agent>) =
+            snapshot.agents.iter().partition(|a| a.state.active());
+        // Finished subagents fold away while others work, and stay open
+        // when they are all there is.
+        let finished_open = self.open(FINISHED, active.is_empty() && runs.is_empty());
+        let mut body: Vec<AnyElement> = runs;
+        if !active.is_empty() {
+            body.push(self.section("Working", active.len(), None, cx));
+            body.extend(active.iter().map(|agent| self.agent_row(agent, now, cx)));
+        }
+        if !finished.is_empty() {
+            body.push(self.section(
+                "Finished",
+                finished.len(),
+                Some((FINISHED, finished_open)),
+                cx,
+            ));
+            if finished_open {
+                body.extend(finished.iter().map(|agent| self.agent_row(agent, now, cx)));
+            }
+        }
         div()
             .id("agents-panel")
             .debug_selector(|| "agents-panel".into())
@@ -544,25 +918,13 @@ impl Render for AgentsPane {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
+                    .px_2()
+                    .py_2()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .children(runs)
-                    .when(!agents.is_empty(), |d| {
-                        d.child(
-                            section_label("Subagents")
-                                .px_1()
-                                .pt_1(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .children(agents.iter().map(|agent| agent_row(agent, now, 6.))),
-                        )
-                    })
-                    .when(self.snapshot.is_empty(), |d| {
+                    .gap_1()
+                    .children(body)
+                    .when(snapshot.is_empty(), |d| {
                         d.child(
                             div()
                                 .p_3()
@@ -579,7 +941,6 @@ impl Render for AgentsPane {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
-    use monocode_core::claude_runs::Step;
 
     fn agent(id: &str, state: State) -> Agent {
         Agent {
@@ -590,10 +951,17 @@ mod tests {
             model: None,
             started_at: Some(1_000),
             updated_at: 61_000,
-            last: Some(Step {
-                tool: Some("Bash".into()),
-                text: "cargo test".into(),
-            }),
+            recent: vec![
+                Step {
+                    tool: Some("Read".into()),
+                    text: "lib.rs".into(),
+                },
+                Step {
+                    tool: Some("Bash".into()),
+                    text: "cargo test".into(),
+                },
+            ],
+            tools: 9,
             summary: (state == State::Done).then(|| "All green".into()),
         }
     }
@@ -621,30 +989,39 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn running_runs_open_finished_ones_fold_and_a_click_flips_them(cx: &mut TestAppContext) {
+    fn open_pane(
+        cx: &mut TestAppContext,
+        snapshot: Snapshot,
+    ) -> (gpui::WindowHandle<AgentsPane>, VisualTestContext) {
         let window = cx.update(|cx| {
             cx.set_reduce_motion(true);
             cx.open_window(Default::default(), |_, cx| {
                 cx.new(|cx| {
                     let mut pane = AgentsPane::new(cx);
                     pane.shown = true;
-                    pane.apply(
-                        Snapshot {
-                            runs: vec![
-                                run("live", &[State::Done, State::Running]),
-                                run("old", &[State::Done]),
-                            ],
-                            agents: vec![agent("solo", State::Running)],
-                        },
-                        cx,
-                    );
+                    pane.apply(snapshot, cx);
                     pane
                 })
             })
             .unwrap()
         });
-        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let visual = VisualTestContext::from_window(window.into(), cx);
+        (window, visual)
+    }
+
+    #[gpui::test]
+    fn running_runs_open_finished_ones_fold_and_a_click_flips_them(cx: &mut TestAppContext) {
+        let (window, mut visual) = open_pane(
+            cx,
+            Snapshot {
+                runs: vec![
+                    run("live", &[State::Done, State::Running]),
+                    run("old", &[State::Done]),
+                ],
+                agents: vec![agent("solo", State::Running)],
+            },
+        );
+        let visual = &mut visual;
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("agents-agent-live1").is_some());
         assert!(visual.debug_bounds("agents-agent-old0").is_none());
@@ -653,11 +1030,30 @@ mod tests {
             .update(visual, |pane, _, _| {
                 assert!(pane.has_agents());
                 assert_eq!(pane.snapshot.running(), 2);
+                // The header, the live run, its working phase and two agents.
+                let mut dots: Vec<&str> = pane.dots.keys().map(String::as_str).collect();
+                dots.sort();
+                assert_eq!(
+                    dots,
+                    [
+                        "agent:live1",
+                        "agent:solo",
+                        "live",
+                        "phase:live/Build",
+                        "run:live"
+                    ]
+                );
             })
             .unwrap();
 
         let old = visual.debug_bounds("agents-run-old").unwrap();
         visual.simulate_click(old.center(), Default::default());
+        visual.refresh().unwrap();
+        // The run opens on its phases; the finished phase stays folded.
+        assert!(visual.debug_bounds("agents-phase-old-Build").is_some());
+        assert!(visual.debug_bounds("agents-agent-old0").is_none());
+        let phase = visual.debug_bounds("agents-phase-old-Build").unwrap();
+        visual.simulate_click(phase.center(), Default::default());
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("agents-agent-old0").is_some());
 
@@ -665,14 +1061,70 @@ mod tests {
         visual.simulate_click(live.center(), Default::default());
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("agents-agent-live1").is_none());
+
+        // Once nothing works, the dots go.
+        window
+            .update(visual, |pane, _, cx| {
+                pane.apply(
+                    Snapshot {
+                        runs: Vec::new(),
+                        agents: vec![agent("solo", State::Done)],
+                    },
+                    cx,
+                );
+                assert!(pane.dots.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn finished_subagents_fold_while_others_work_and_rows_open_their_steps(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut visual) = open_pane(
+            cx,
+            Snapshot {
+                runs: Vec::new(),
+                agents: vec![agent("busy", State::Running), agent("done", State::Done)],
+            },
+        );
+        let visual = &mut visual;
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("agents-agent-busy").is_some());
+        assert!(visual.debug_bounds("agents-agent-done").is_none());
+
+        let finished = visual.debug_bounds("agents-section-Finished").unwrap();
+        visual.simulate_click(finished.center(), Default::default());
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("agents-agent-done").is_some());
+
+        let closed = visual.debug_bounds("agents-agent-busy").unwrap();
+        visual.simulate_click(closed.center(), Default::default());
+        visual.refresh().unwrap();
+        let open = visual.debug_bounds("agents-agent-busy").unwrap();
+        assert!(open.size.height > closed.size.height);
+        window
+            .update(visual, |pane, _, _| {
+                assert!(pane.toggled.contains("agent:busy"));
+            })
+            .unwrap();
     }
 
     #[test]
-    fn rows_read_as_a_step_or_a_report() {
-        assert_eq!(
-            step_line(&agent("a", State::Running)).as_deref(),
-            Some("Bash · cargo test")
-        );
+    fn clocks_and_tools_read_short() {
+        assert_eq!(elapsed(59_000), "59s");
         assert_eq!(elapsed(60_000), "1m 00s");
+        assert_eq!(elapsed(3_660_000), "1h 01m");
+        assert_eq!(tool_glyph(Some("Bash")), "terminal");
+        assert_eq!(tool_glyph(Some("Edit")), "pencil-line");
+        assert_eq!(tool_glyph(None), "message-square");
+        let a = agent("a", State::Running);
+        let b = Agent {
+            started_at: Some(5_000),
+            updated_at: 90_000,
+            ..agent("b", State::Done)
+        };
+        assert_eq!(span([&a, &b].into_iter(), true, 100_000), Some(99_000));
+        assert_eq!(span([&a, &b].into_iter(), false, 100_000), Some(89_000));
     }
 }

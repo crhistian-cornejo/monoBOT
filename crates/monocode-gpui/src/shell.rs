@@ -111,7 +111,9 @@ actions!(
     [
         NewCodex,
         NewClaude,
+        SwitchProject,
         OpenProject,
+        NextAttentionSession,
         CloseTab,
         CloseAllTabs,
         ArchiveSession,
@@ -224,6 +226,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-t"), NewCodex, context),
         KeyBinding::new(&format!("{modifier}-shift-n"), NewClaude, context),
         KeyBinding::new(&format!("{modifier}-o"), OpenProject, context),
+        KeyBinding::new(&format!("{modifier}-shift-o"), SwitchProject, context),
+        KeyBinding::new(&format!("{modifier}-shift-u"), NextAttentionSession, context),
         KeyBinding::new(&format!("{modifier}-p"), GoToFile, context),
         KeyBinding::new(&format!("{modifier}-shift-p"), OpenCommandPalette, context),
         KeyBinding::new(&format!("{modifier}-,"), OpenSettings, context),
@@ -629,6 +633,7 @@ struct SessionPreview {
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
     quick_open: Option<quick_open::Open>,
+    project_switcher: Option<quick_open::ProjectSwitcher>,
     image_lightbox: Option<(Entity<crate::image_lightbox::ImageLightbox>, Subscription)>,
     app_bridge: Option<monocode_core::mono::bridge::Server>,
     mobile: mobile_host::Mobile,
@@ -1073,6 +1078,7 @@ impl Shell {
         let mut this = Self {
             monos: None,
             quick_open: None,
+            project_switcher: None,
             image_lightbox: None,
             app_bridge: None,
             mobile: mobile_host::Mobile::default(),
@@ -4762,6 +4768,7 @@ impl Shell {
             monos.update(cx, |m, cx| m.close(cx));
         }
         self.workspace.project = path.clone();
+        self.workspace.record_project_visit(&path);
         self.workspace.active = None;
         self.workspace.collapsed.remove(&path);
         // Original-layout project buttons leave the standalone Mono/app view.
@@ -6049,9 +6056,12 @@ impl Shell {
                         (monos, manager.active.clone())
                     })
                     .unwrap_or_default();
+                let projects = self.workspace.projects_by_mru();
+                let meta = self.project_picker_meta(cx);
                 let picker = cx.new(|cx| {
-                    ProjectPicker::new(&self.workspace.projects, &self.workspace.project, cx)
+                    ProjectPicker::new(&projects, &self.workspace.project, cx)
                         .appearance(self.workspace.project_appearance.clone())
+                        .meta(meta)
                         .allow_remote()
                         .monos(monos, active, cx)
                 });
@@ -6090,9 +6100,12 @@ impl Shell {
             }
             // SidebarWorktreeSwitcher's menu under the project header.
             MenuTarget::Header => {
+                let projects = self.workspace.projects_by_mru();
+                let meta = self.project_picker_meta(cx);
                 let picker = cx.new(|cx| {
-                    ProjectPicker::new(&self.workspace.projects, &self.workspace.project, cx)
+                    ProjectPicker::new(&projects, &self.workspace.project, cx)
                         .appearance(self.workspace.project_appearance.clone())
+                        .meta(meta)
                         .allow_remote()
                 });
                 events.push(cx.subscribe_in(
@@ -9278,7 +9291,13 @@ impl Render for Shell {
                 }),
             )
             .on_action(cx.listener(|this, _: &NewClaude, _, cx| this.create(Kind::Claude, cx)))
+            .on_action(cx.listener(|this, _: &SwitchProject, window, cx| {
+                this.open_project_switcher(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenProject, _, cx| this.open_project(cx)))
+            .on_action(cx.listener(|this, _: &NextAttentionSession, window, cx| {
+                this.focus_next_attention(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 // A pinned tab stays put: ⌘W only closes what sits inside
                 // it, a dock terminal, a review file or one pane of a split.
@@ -9393,6 +9412,10 @@ impl Render for Shell {
                 }
                 if this.remote_project_picker.is_some() {
                     this.close_remote_project(window, cx);
+                    return;
+                }
+                if this.project_switcher.is_some() {
+                    this.close_project_switcher(window, cx);
                     return;
                 }
                 if this.quick_open.is_some() {
@@ -9650,6 +9673,7 @@ impl Render for Shell {
             .children(self.action_modal(window, cx))
             .children(self.resource_modal(window, cx))
             .children(self.quick_open_modal(window, cx))
+            .children(self.project_switcher_modal(window, cx))
             .children(self.search_modal(window, cx))
             .children(self.remote_project_modal(window, cx))
             .children(self.notice_modals(window, cx))

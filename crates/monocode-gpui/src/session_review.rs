@@ -2,11 +2,11 @@
 //! reply, with Undo, Keep and Review. The checkpoint runs off the UI thread.
 use crate::{
     file_icons::file_type_icon,
-    right_panel::{DIFF_ADD, DIFF_DEL, format_integer, tabular},
+    right_panel::{format_integer, tabular},
     theme::*,
 };
 use gpui::{
-    Context, EventEmitter, FontWeight, Role, SharedString, Task, Window, div, prelude::*, px, rgb,
+    Context, EventEmitter, FontWeight, Role, SharedString, Task, Window, div, prelude::*, px,
 };
 use monocode_core::checkpoint::{CheckpointFile, CheckpointStatus};
 
@@ -202,12 +202,12 @@ fn counts(additions: i64, deletions: i64, gap: f32) -> gpui::Div {
         .font_features(tabular())
         .child(
             div()
-                .text_color(rgb(DIFF_ADD))
+                .text_color(diff_foreground(true))
                 .child(format!("+{}", format_integer(additions))),
         )
         .child(
             div()
-                .text_color(rgb(DIFF_DEL))
+                .text_color(diff_foreground(false))
                 .child(format!("-{}", format_integer(deletions))),
         )
 }

@@ -88,6 +88,8 @@ pub(crate) struct Workspace {
     pub tab_workspaces: HashMap<i64, String>,
     pub active: Option<i64>,
     pub projects: Vec<String>,
+    /// Projects ordered by most recent visit, newest first, for quick switching.
+    pub project_mru: Vec<String>,
     /// Projects archived from the rail, newest first. Their chats stay in
     /// history; adding the project again takes it out of this list.
     pub archived_projects: Vec<String>,
@@ -331,6 +333,7 @@ impl Default for Workspace {
             tab_workspaces: HashMap::new(),
             active: None,
             projects: Vec::new(),
+            project_mru: Vec::new(),
             archived_projects: Vec::new(),
             project: String::new(),
             project_focus: HashMap::new(),
@@ -643,6 +646,36 @@ impl Workspace {
         if !self.projects.iter().any(|p| p == path) {
             self.projects.push(path.into());
         }
+    }
+    /// Records `path` as the most recently visited project so quick switching
+    /// and global search surface recently used projects first.
+    pub fn record_project_visit(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.project_mru.retain(|p| p != path);
+        self.project_mru.insert(0, path.to_owned());
+        self.project_mru.truncate(64);
+    }
+    /// Projects ordered with the active project first, then recently visited
+    /// ones, then any remaining open projects in their visible order.
+    pub fn projects_by_mru(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.projects.len());
+        let mut push_if_open = |path: &str| {
+            if self.projects.iter().any(|p| p == path) && !out.iter().any(|p| p == path) {
+                out.push(path.to_owned());
+            }
+        };
+        if !self.project.is_empty() {
+            push_if_open(&self.project);
+        }
+        for path in &self.project_mru {
+            push_if_open(path);
+        }
+        for path in self.visible_project_order() {
+            push_if_open(&path);
+        }
+        out
     }
     /// The rail group a project is listed under. Assignments to deleted
     /// groups leave the project in the ungrouped list.
@@ -1701,5 +1734,21 @@ mod tests {
         assert_eq!(restored.docks["/work"].terminals, ["/work/sub"]);
         assert!(!restored.docks["/work"].open);
         assert_eq!(restored.desktop_workspace_snapshot.as_ref(), Some(&source));
+    }
+    #[test]
+    fn projects_by_mru_places_current_then_recently_visited_projects_first() {
+        let mut state = Workspace {
+            projects: ["/a", "/b", "/c", "/d"].map(str::to_owned).to_vec(),
+            project: "/c".into(),
+            ..Default::default()
+        };
+        state.record_project_visit("/b");
+        state.record_project_visit("/d");
+        state.record_project_visit("/c");
+        state.record_project_visit("/removed");
+        assert_eq!(state.projects_by_mru(), ["/c", "/d", "/b", "/a"]);
+        state.project = "/b".into();
+        state.record_project_visit("/b");
+        assert_eq!(state.projects_by_mru(), ["/b", "/c", "/d", "/a"]);
     }
 }

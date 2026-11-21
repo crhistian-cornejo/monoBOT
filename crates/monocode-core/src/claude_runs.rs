@@ -12,13 +12,15 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// How much of an agent's transcript is read to find its latest step.
 const TAIL: u64 = 256 * 1024;
+/// How many of an agent's latest steps are kept, its work log.
+const RECENT: usize = 6;
 /// How much of an agent's transcript is read to find when it started.
 const HEAD: u64 = 16 * 1024;
 /// An unfinished agent whose transcript has not moved for this long has
@@ -59,9 +61,19 @@ pub struct Agent {
     pub started_at: Option<u64>,
     /// When its transcript last changed.
     pub updated_at: u64,
-    pub last: Option<Step>,
+    /// Its latest steps, oldest first: the newest is what it is doing now.
+    pub recent: Vec<Step>,
+    /// Tool calls it made so far, over its whole transcript.
+    pub tools: usize,
     /// First line of what it reported back, once done.
     pub summary: Option<String>,
+}
+
+impl Agent {
+    /// The latest thing it did.
+    pub fn last(&self) -> Option<&Step> {
+        self.recent.last()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,8 +171,11 @@ pub fn session_dir(home: &Path, id: &str) -> Option<PathBuf> {
 struct Cached {
     stamp: (u64, u64),
     started_at: Option<u64>,
-    last: Option<Step>,
+    recent: Vec<Step>,
     model: Option<String>,
+    /// Tool calls counted up to `counted`, the end of the last whole line.
+    tools: usize,
+    counted: u64,
 }
 
 /// Rereads only what changed between scans.
@@ -209,7 +224,8 @@ impl Scanner {
                     .or(cached.model.clone()),
                 started_at: cached.started_at,
                 updated_at,
-                last: cached.last,
+                recent: cached.recent,
+                tools: cached.tools,
                 summary: None,
             });
         }
@@ -294,7 +310,8 @@ impl Scanner {
                 model: cached.model,
                 started_at: cached.started_at,
                 updated_at: changed,
-                last: cached.last,
+                recent: cached.recent,
+                tools: cached.tools,
                 summary: result.and_then(|entry| summary(&entry["result"])),
             });
         }
@@ -312,17 +329,24 @@ impl Scanner {
         if let Some(cached) = self.transcripts.get(path).filter(|c| c.stamp == stamp) {
             return cached.clone();
         }
-        let (last, model) = latest(&read_tail(path, TAIL));
-        let started_at = self
-            .transcripts
-            .get(path)
+        let (recent, model) = recent_steps(&read_tail(path, TAIL), RECENT);
+        let before = self.transcripts.get(path);
+        let started_at = before
             .and_then(|c| c.started_at)
             .or_else(|| first_timestamp(&read_head(path, HEAD)));
+        // Count only what was appended since; a rewritten file starts over.
+        let (tools, counted) = match before.filter(|c| c.counted <= stamp.0) {
+            Some(c) => (c.tools, c.counted),
+            None => (0, 0),
+        };
+        let (more, counted) = count_tools(path, counted);
         let cached = Cached {
             stamp,
             started_at,
-            last,
+            recent,
             model,
+            tools: tools + more,
+            counted,
         };
         self.transcripts.insert(path.to_owned(), cached.clone());
         cached
@@ -378,11 +402,12 @@ fn summary(result: &Value) -> Option<String> {
     (!counts.is_empty()).then(|| counts.join(", "))
 }
 
-/// The newest step and model in a transcript's tail. The first line may be
-/// cut in half; it simply fails to parse.
-fn latest(tail: &str) -> (Option<Step>, Option<String>) {
+/// The newest `max` steps (oldest first) and the model in a transcript's
+/// tail. The first line may be cut in half; it simply fails to parse.
+fn recent_steps(tail: &str, max: usize) -> (Vec<Step>, Option<String>) {
     let mut model = None;
-    for line in tail.lines().rev() {
+    let mut steps = Vec::new();
+    'lines: for line in tail.lines().rev() {
         if !line.starts_with('{') || !line.contains("\"assistant\"") {
             continue;
         }
@@ -397,36 +422,71 @@ fn latest(tail: &str) -> (Option<Step>, Option<String>) {
         }
         let blocks = entry["message"]["content"].as_array();
         for block in blocks.into_iter().flatten().rev() {
-            match block["type"].as_str() {
+            let step = match block["type"].as_str() {
                 Some("tool_use") => {
                     let name = block["name"].as_str().unwrap_or("Tool");
-                    return (
-                        Some(Step {
-                            tool: Some(name.into()),
-                            text: tool_text(name, &block["input"]),
-                        }),
-                        model,
-                    );
+                    Some(Step {
+                        tool: Some(name.into()),
+                        text: tool_text(name, &block["input"]),
+                    })
                 }
-                Some("text") => {
-                    if let Some(line) = block["text"]
-                        .as_str()
-                        .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
-                    {
-                        return (
-                            Some(Step {
-                                tool: None,
-                                text: clip(line, 200),
-                            }),
-                            model,
-                        );
-                    }
-                }
-                _ => {}
+                Some("text") => block["text"]
+                    .as_str()
+                    .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(|line| Step {
+                        tool: None,
+                        text: clip(line, 200),
+                    }),
+                _ => None,
+            };
+            steps.extend(step);
+            if steps.len() >= max {
+                break 'lines;
             }
         }
     }
-    (None, model)
+    steps.reverse();
+    (steps, model)
+}
+
+/// Tool calls in the whole lines of `path` after byte `from`, and where the
+/// last whole line ends. Streams, so a long transcript costs no memory, and
+/// a line still being written is left for the next scan.
+fn count_tools(path: &Path, from: u64) -> (usize, u64) {
+    let Ok(mut file) = fs::File::open(path) else {
+        return (0, from);
+    };
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return (0, from);
+    }
+    let mut reader = BufReader::new(file);
+    let (mut tools, mut at) = (0, from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(n) if line.last() == Some(&b'\n') => {
+                at += n as u64;
+                tools += tool_uses(&line);
+            }
+            Ok(_) => break,
+        }
+    }
+    (tools, at)
+}
+
+/// `tool_use` blocks on one assistant line. Inside a string (a tool result
+/// quoting a transcript) the quotes are escaped, so they don't match.
+fn tool_uses(line: &[u8]) -> usize {
+    let assistant: &[u8] = br#""type":"assistant""#;
+    let tool_use: &[u8] = br#""type":"tool_use""#;
+    if !line.windows(assistant.len()).any(|w| w == assistant) {
+        return 0;
+    }
+    line.windows(tool_use.len())
+        .filter(|w| *w == tool_use)
+        .count()
 }
 
 /// The part of a tool's input that says what it is doing.

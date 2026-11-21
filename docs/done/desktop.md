@@ -232,19 +232,31 @@ nothing is running. A message sent while it waits goes out as a new
 ## Agents tab
 
 When the Claude chat in view starts subagents or a workflow, the right panel
-(and the Classic sidebar) gets an **Agents** tab. It lists each workflow run
-with its phases in the script's order, and under each phase its agents. Every
-agent shows whether it is running, done, failed or stopped, how long it has
-taken, and its latest step (`Bash · cargo test …`, `Edit · system.rs`) or, once
-done, the first line of its report. Subagents started outside a workflow are
-listed below the runs. Running runs open by default and finished runs fold;
-clicking a run's header flips it.
+(and the Classic sidebar) gets an **Agents** tab. Its header says how many
+agents work and how many finished, with the app's 3×3 dots turning while any
+works. Each workflow run is a card: its mark, name and clock, a bar of how its
+agents stand (done, failed, stopped, working), "3/8 agents · Phase 2 of 3:
+Verify", and its phases in the script's order, each with its own mark, count
+and clock, folding its agents. Running runs and phases open by default and
+finished ones fold; a click flips them.
+
+Subagents started outside a workflow follow, under **Working** and then
+**Finished**, which folds while others work and stays open when they are all
+there is. Every agent row shows its mark (the dots while it works, a check, a
+cross or a still ring), its name and clock, what it does now (the tool's icon
+and name, then its command or file in mono) or, once done, the first line of
+its report, and under it the model and how many tools it called. A click opens
+its latest six steps on a rail, with how many came before. Each turning mark
+is its own small `SessionMark` view, so the clock repaints the dots and not
+the pane.
 
 Claude Code does not stream this work to the app; it writes it under
 `<CLAUDE_CONFIG_DIR>/projects/<cwd>/<session>/` (`subagents/agent-*.jsonl` and
 `.meta.json`, `subagents/workflows/<run>/journal.jsonl`, and the run's script
 in `workflows/scripts/`). `monocode_core::claude_runs` reads those files and
-only rereads the ones whose size or time changed. The pane
+only rereads the ones whose size or time changed; it counts an agent's tool
+calls over the lines appended since the last scan, so a long transcript is
+read once. The pane
 (`crates/monocode-gpui/src/agents_pane.rs`) polls it off the UI thread: every
 1.5 s while the tab is on screen and every 6 s otherwise, which is only to
 know whether the tab should be there. An unfinished agent whose transcript

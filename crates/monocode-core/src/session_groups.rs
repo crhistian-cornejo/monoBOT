@@ -133,12 +133,14 @@ impl Groups {
     }
 }
 
-/// Where a loose session sits in the sidebar, as T3 Code's sidebar: work
-/// under way first, then finished work the user has not opened yet, then
-/// the rest by date.
+/// Where a loose session sits in the sidebar, as T3 Code's sidebar: sessions
+/// waiting on the user first, then work under way, then finished work the user
+/// has not opened yet, then the rest by date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
-    /// Its agent works, or waits on the user's approval or answer.
+    /// Waiting on the user's approval or answer.
+    NeedsYou,
+    /// Its agent is actively working.
     Working,
     /// Its last turn finished while the user was elsewhere.
     Done,
@@ -147,7 +149,9 @@ pub enum Section {
 
 impl Section {
     pub fn of(working: bool, needs_you: bool, unseen_finished: bool) -> Self {
-        if working || needs_you {
+        if needs_you {
+            Self::NeedsYou
+        } else if working {
             Self::Working
         } else if unseen_finished {
             Self::Done
@@ -158,6 +162,7 @@ impl Section {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::NeedsYou => "Needs you",
             Self::Working => "Working",
             Self::Done => "Done",
             Self::Earlier => "Earlier",
@@ -167,17 +172,19 @@ impl Section {
 
 /// Loose sessions split into the sidebar's sections, each keeping the
 /// list's order.
-pub fn sections(ids: &[i64], section: impl Fn(i64) -> Section) -> [(Section, Vec<i64>); 3] {
+pub fn sections(ids: &[i64], section: impl Fn(i64) -> Section) -> [(Section, Vec<i64>); 4] {
     let mut split = [
+        (Section::NeedsYou, Vec::new()),
         (Section::Working, Vec::new()),
         (Section::Done, Vec::new()),
         (Section::Earlier, Vec::new()),
     ];
     for &id in ids {
         let at = match section(id) {
-            Section::Working => 0,
-            Section::Done => 1,
-            Section::Earlier => 2,
+            Section::NeedsYou => 0,
+            Section::Working => 1,
+            Section::Done => 2,
+            Section::Earlier => 3,
         };
         split[at].1.push(id);
     }
@@ -494,17 +501,20 @@ pub fn resolve_work_item(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn loose_sessions_split_into_working_then_done_then_the_rest() {
+    fn loose_sessions_split_into_needs_you_then_working_then_done_then_the_rest() {
+        assert_eq!(Section::of(true, true, true), Section::NeedsYou);
+        assert_eq!(Section::of(false, true, false), Section::NeedsYou);
         assert_eq!(Section::of(true, false, true), Section::Working);
-        assert_eq!(Section::of(false, true, false), Section::Working);
         assert_eq!(Section::of(false, false, true), Section::Done);
         assert_eq!(Section::of(false, false, false), Section::Earlier);
         let section = |id: i64| match id {
+            6 => Section::NeedsYou,
             2 | 5 => Section::Working,
             3 => Section::Done,
             _ => Section::Earlier,
         };
-        let [working, done, earlier] = sections(&[1, 2, 3, 4, 5], section);
+        let [needs_you, working, done, earlier] = sections(&[1, 2, 3, 4, 5, 6], section);
+        assert_eq!(needs_you, (Section::NeedsYou, vec![6]));
         assert_eq!(working, (Section::Working, vec![2, 5]));
         assert_eq!(done, (Section::Done, vec![3]));
         assert_eq!(earlier, (Section::Earlier, vec![1, 4]));

@@ -563,7 +563,7 @@ impl SearchView {
     fn suggestions(&self) -> Vec<Hit> {
         let mut hits = vec![];
         let (conversations, files, projects) = match self.scope {
-            Scope::All => (5, 4, 0),
+            Scope::All => (5, 4, 4),
             Scope::Conversations => (10, 0, 0),
             Scope::Files => (0, 10, 0),
             Scope::Projects => (0, 0, 12),
@@ -603,16 +603,22 @@ impl SearchView {
                     updated_at: 0,
                 }),
         );
-        hits.extend(self.projects.iter().take(projects).map(|path| Hit {
-            id: format!("project:{path}"),
-            target: Target::Project(path.clone()),
-            title: search::project_name(path),
-            meta: path.clone(),
-            provider: String::new(),
-            highlights: vec![],
-            score: 0,
-            updated_at: 0,
-        }));
+        hits.extend(
+            self.projects
+                .iter()
+                .filter(|path| self.scope == Scope::Projects || path.as_str() != self.cwd)
+                .take(projects)
+                .map(|path| Hit {
+                    id: format!("project:{path}"),
+                    target: Target::Project(path.clone()),
+                    title: search::project_name(path),
+                    meta: path.clone(),
+                    provider: String::new(),
+                    highlights: vec![],
+                    score: 0,
+                    updated_at: 0,
+                }),
+        );
         hits
     }
     /// The list child that holds hit `ix`, counting the notice and headings.
@@ -1466,6 +1472,45 @@ mod tests {
         visual.simulate_keystrokes("shift-tab");
         window
             .update(visual, |view, _, _| assert_eq!(view.scope, Scope::All))
+            .unwrap();
+    }
+    #[gpui::test]
+    fn search_panel_suggests_other_recent_projects_in_all_scope(cx: &mut TestAppContext) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    SearchView::new(
+                        "/work/current".into(),
+                        Arc::new(Mutex::new(store)),
+                        Sources {
+                            projects: vec![
+                                "/work/current".into(),
+                                "/work/previous".into(),
+                                "/work/other".into(),
+                            ],
+                            panel: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                let projects: Vec<_> = view
+                    .hits
+                    .iter()
+                    .filter_map(|hit| match &hit.target {
+                        Target::Project(path) => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(projects, ["/work/previous", "/work/other"]);
+            })
             .unwrap();
     }
 }

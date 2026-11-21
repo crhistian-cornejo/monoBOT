@@ -59,17 +59,13 @@ or too fragile across OS updates.
 6. **The row's right slot.** It shows a compact relative time ("5m", "3h"),
    which becomes a live `m:ss` timer while the agent works. Holding ⌘ swaps
    it for 1–9 jump hints.
-7. **A "Needs you" section** above the project groups, ranked waiting, then
-   unread, then working, with its order frozen while visible. Add a "Next
-   session needing attention" command.
+7. ~~**A "Needs you" section** above the project groups, ranked waiting, then unread, then working, with its order frozen while visible. Add a "Next session needing attention" command.~~ Implemented: `Section::NeedsYou` leads the sidebar above Working/Done in both layouts, and `Session: Next Needing Attention` (`⌘⇧U`, also in `⌘⇧P`) jumps across projects by priority (waiting on approval/question → unseen finished → working).
 8. **Send keys and labels.** The button reads Send, Steer or Queue by state.
    ↩ steers, ⌥↩ queues and ⌘↩ interrupts. Queued messages stack above the
    composer and fold behind a count from two up.
 9. **The "Worked for" fold counts failures** ("Worked for 42s · 1 failed")
    and never hides a failed or running tool.
-10. **The diff panel gets a "Reviewed" checkbox per file**, which collapses
-    the file. Lockfiles and generated files are greyed and left out of the
-    totals. ⌥↓ and ⌥↑ jump between hunks.
+10. ~~**The diff panel gets a "Reviewed" checkbox per file**, which collapses the file. Lockfiles and generated files are greyed and left out of the totals. ⌥↓ and ⌥↑ jump between hunks.~~ Implemented in `diff_view.rs` + `monocode_core::diff::generated_tag` (Viewed toggle per file with toolbar progress counter, auto-collapsed lockfiles/generated artifacts excluded from non-generated totals, `⌥↑`/`⌥↓` hunk navigation).
 
 ### Seen on the first screen, to check
 
@@ -89,6 +85,4 @@ or too fragile across OS updates.
 - Sidebar rows are 32 pt with 14 pt medium labels. The macOS source list is
   13 pt regular on 28 pt rows. Try a compact density instead of relying on
   interface scale.
-- The git-status letters in Changes (`right_panel::AMBER_400`, `SKY_400`)
-  and the pastel `DIFF_ADD` and `DIFF_DEL` still fail contrast on light
-  themes.
+- ~~The git-status letters in Changes (`right_panel::AMBER_400`, `SKY_400`) and the pastel `DIFF_ADD` and `DIFF_DEL` still fail contrast on light themes.~~ Fixed: `changes::status_color`, `diff_view`, `changes_shelf`, `session_review`, `explorer`, `project_rail`, `transcript::{tools, git_turns}` and `monos::dashboard` now use `theme::{info, warning, success, diff_foreground}` and the dead constants are removed.
