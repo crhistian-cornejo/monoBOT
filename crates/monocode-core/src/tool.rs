@@ -5,7 +5,8 @@ mod presentation;
 pub mod summary;
 pub mod tasks;
 pub use presentation::{
-    app_activity, app_cli_action, app_tool, visual_tool, CommandStep, ToolPresentation, VisualStep,
+    app_activity, app_cli_action, app_tool, delegate_tool, visual_tool, CommandStep, DelegateStep,
+    ToolPresentation, VisualStep,
 };
 
 /// The app's own step while a conversation carries over from another model.

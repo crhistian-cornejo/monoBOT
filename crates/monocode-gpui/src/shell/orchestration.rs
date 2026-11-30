@@ -2155,12 +2155,13 @@ impl Shell {
         if !run.isolated {
             return;
         }
-        let keep: Vec<String> = self
+        let mut keep: Vec<String> = self
             .orchestrations
             .values()
             .flat_map(|live| live.run.tasks.iter())
             .filter_map(|t| t.workspace.as_ref().map(|w| w.checkout.clone()))
             .collect();
+        keep.extend(self.delegations.active_worktree_checkouts());
         let checkout = run.checkout.clone();
         cx.background_executor()
             .spawn(async move {
@@ -2432,8 +2433,17 @@ impl Shell {
             .workspace
             .active
             .and_then(|id| self.sessions.get(&id).map(|chat| (id, chat.downgrade())));
+        let delegated = self
+            .workspace
+            .active
+            .map(|id| (id, self.delegated_items_for_parent(id)));
         let agents = panel.read(cx).agents.clone();
-        agents.update(cx, |pane, cx| pane.set_chat(chat, cx));
+        agents.update(cx, |pane, cx| {
+            pane.set_chat(chat, cx);
+            if let Some((parent, items)) = delegated {
+                pane.set_delegated(parent, items, cx);
+            }
+        });
     }
 
     /// The Agents tab came or went; in Classic its sidebar tab gives way to

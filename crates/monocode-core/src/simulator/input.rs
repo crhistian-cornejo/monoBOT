@@ -258,13 +258,18 @@ impl Runner {
     }
 
     pub fn call(&self, action: &str, body: &Value, timeout: Duration) -> Result<Value, Failure> {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(2))
-            .timeout(timeout)
-            .build();
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(2))
+                .max_idle_connections(8)
+                .max_idle_connections_per_host(4)
+                .build()
+        });
         let response = agent
             .post(&format!("http://127.0.0.1:{}/{action}", self.port))
+            .timeout(timeout)
             .set("X-Monobot-Token", &self.token)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
@@ -386,11 +391,49 @@ fn start(udid: &str, key: &str) -> Result<Runner, String> {
     Ok(runner)
 }
 
+/// In-memory cache of live runners per device UDID so taps/swipes/keys avoid
+/// reading `devices/<udid>.json` from disk on every single interaction.
+fn runner_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Runner>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Runner>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_runner(udid: &str, key: &str) -> Option<Runner> {
+    if let Ok(map) = runner_cache().lock() {
+        if let Some(r) = map.get(udid) {
+            if r.key == key {
+                return Some(r.clone());
+            }
+        }
+    }
+    let saved = Runner::saved(udid)?;
+    if saved.key == key {
+        if let Ok(mut map) = runner_cache().lock() {
+            map.insert(udid.to_owned(), saved.clone());
+        }
+    }
+    Some(saved)
+}
+
+fn forget_cached_runner(udid: &str) {
+    if let Ok(mut map) = runner_cache().lock() {
+        map.remove(udid);
+    }
+}
+
+/// Pre-warm the XCUITest runner on a booted device so the user's first click
+/// or swipe in the Simulator pane lands immediately instead of waiting for
+/// `xcodebuild test-without-building`.
+pub fn warm(udid: &str) -> Result<(), String> {
+    act_known(udid, "status", &json!({}), Duration::from_secs(60)).map(|_| ())
+}
+
 /// Runs `action` on a device the caller already follows, such as the live
-/// pane's: straight to its runner when one answers, without listing the
-/// devices first (`simctl list` costs about 90 ms, a tenth of a tap). Only
-/// when no runner answers does it check that the device is booted, before
-/// starting one.
+/// pane's: straight to its runner via the in-memory cache and HTTP keep-alive
+/// pool, without listing devices or reading disk JSON. Only when no runner
+/// answers does it check that the device is booted before starting one.
 pub fn act_known(
     udid: &str,
     action: &str,
@@ -398,11 +441,11 @@ pub fn act_known(
     timeout: Duration,
 ) -> Result<Value, String> {
     let key = current_key()?;
-    if let Some(runner) = Runner::saved(udid).filter(|runner| runner.key == key) {
+    if let Some(runner) = cached_runner(udid, &key).filter(|runner| runner.key == key) {
         match runner.call(action, body, timeout) {
             Ok(result) => return Ok(result),
             Err(Failure::Said(error)) => return Err(error),
-            Err(Failure::Unreachable) => {}
+            Err(Failure::Unreachable) => forget_cached_runner(udid),
         }
     }
     super::booted(Some(udid))?;
@@ -412,24 +455,31 @@ pub fn act_known(
 /// Runs `action` on the device's runner, starting one when none answers.
 pub fn act(udid: &str, action: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
     let key = current_key()?;
-    if let Some(runner) = Runner::saved(udid) {
+    if let Some(runner) = cached_runner(udid, &key) {
         if runner.key == key {
             match runner.call(action, body, timeout) {
                 Ok(result) => return Ok(result),
                 Err(Failure::Said(error)) => return Err(error),
-                Err(Failure::Unreachable) => {}
+                Err(Failure::Unreachable) => forget_cached_runner(udid),
             }
         } else {
             // Built from older sources or for another Xcode: end it so the
             // device has one runner, the current one.
             let _ = runner.call("stop", &json!({}), Duration::from_secs(5));
+            forget_cached_runner(udid);
         }
     }
     let runner = start(udid, &key)?;
+    if let Ok(mut map) = runner_cache().lock() {
+        map.insert(udid.to_owned(), runner.clone());
+    }
     runner
         .call(action, body, timeout)
         .map_err(|failure| match failure {
-            Failure::Unreachable => "The simulator runner stopped answering".into(),
+            Failure::Unreachable => {
+                forget_cached_runner(udid);
+                "The simulator runner stopped answering".into()
+            }
             Failure::Said(error) => error,
         })
 }

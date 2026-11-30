@@ -34,6 +34,14 @@ pub(super) fn supervised_args() -> Result<Vec<String>, String> {
 }
 
 pub(super) fn api_key() -> Option<String> {
+    for env_key in ["DEVIN_API_KEY", "WINDSURF_API_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
     let home = dirs_home()?;
     let mut candidates = Vec::new();
     for key in ["APPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
@@ -42,6 +50,7 @@ pub(super) fn api_key() -> Option<String> {
         }
     }
     for path in [
+        "Library/Application Support/devin/credentials.toml",
         "AppData/Roaming/devin/credentials.toml",
         ".local/share/devin/credentials.toml",
         ".config/devin/credentials.toml",

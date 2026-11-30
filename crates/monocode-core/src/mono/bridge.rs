@@ -202,26 +202,24 @@ fn serve(
     };
     writeln!(stream, "{response}").map_err(|e| e.to_string())
 }
-/// Runs before any GUI initialization, so a provider tool never opens a window.
-pub fn client(args: &[String]) -> Result<Value, String> {
-    if args
-        .first()
-        .is_none_or(|s| matches!(s.as_str(), "help" | "--help" | "-h"))
-    {
-        return Ok(json!({"help":HELP}));
-    }
-    let action = args[0].clone();
+/// Shared `--json` / `--input` / inline `{...}` argument parser for local app
+/// and delegation CLI subcommands.
+pub(crate) fn parse_cli_json_args(
+    args: &[String],
+    allow_request_id: bool,
+    label: &str,
+) -> Result<(Value, Option<String>), String> {
     let mut input = json!({});
-    let mut request_id = super::new_id();
-    let mut args = args[1..].iter();
-    while let Some(arg) = args.next() {
+    let mut request_id = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => {
-                input = serde_json::from_str(args.next().ok_or("--json needs JSON")?)
-                    .map_err(|e| e.to_string())?
+                input = serde_json::from_str(iter.next().ok_or("--json needs JSON")?)
+                    .map_err(|e| e.to_string())?;
             }
             "--input" => {
-                let path = args.next().ok_or("--input needs a path")?;
+                let path = iter.next().ok_or("--input needs a path")?;
                 let text = if path == "-" {
                     let mut text = String::new();
                     std::io::stdin()
@@ -237,21 +235,36 @@ pub fn client(args: &[String]) -> Result<Value, String> {
                 }
                 input = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             }
-            "--request-id" => request_id = args.next().ok_or("--request-id needs an ID")?.clone(),
-            json if json.starts_with('{') => {
-                input = serde_json::from_str(json).map_err(|e| e.to_string())?
+            "--request-id" if allow_request_id => {
+                request_id = Some(iter.next().ok_or("--request-id needs an ID")?.clone());
             }
-            _ => return Err(format!("Unknown app argument: {arg}")),
+            json if json.starts_with('{') => {
+                input = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            }
+            _ => return Err(format!("Unknown {label} argument: {arg}")),
         }
     }
-    call(action, input, request_id)
+    Ok((input, request_id))
+}
+
+/// Runs before any GUI initialization, so a provider tool never opens a window.
+pub fn client(args: &[String]) -> Result<Value, String> {
+    if args
+        .first()
+        .is_none_or(|s| matches!(s.as_str(), "help" | "--help" | "-h"))
+    {
+        return Ok(json!({"help":HELP}));
+    }
+    let action = args[0].clone();
+    let (input, request_id) = parse_cli_json_args(&args[1..], true, "app")?;
+    call(action, input, request_id.unwrap_or_else(super::new_id))
 }
 
 /// One authenticated request to the running app, with the capability this
 /// provider process inherited.
-fn call(action: String, input: Value, request_id: String) -> Result<Value, String> {
+pub(crate) fn call(action: String, input: Value, request_id: String) -> Result<Value, String> {
     let endpoint: SocketAddr = std::env::var("MONOCODE_APP_ENDPOINT")
-        .map_err(|_| "App access is unavailable outside a Mono's provider process")?
+        .map_err(|_| "App access is unavailable outside a monoBOT provider process")?
         .parse()
         .map_err(|_| "Invalid app endpoint")?;
     if !endpoint.ip().is_loopback() {
@@ -317,20 +330,49 @@ pub fn mcp_server(
     Some(json!({"type":"stdio","command":mono.executable,"args":["app-mcp"]}))
 }
 
+/// Convert a Claude-style stdio MCP server entry to ACP's `mcpServers` format.
+pub(crate) fn to_acp_mcp(
+    server_name: &str,
+    mut server: Value,
+    env_keys: &[&str],
+    environment: &HashMap<String, String>,
+) -> Option<Value> {
+    server.as_object_mut()?.remove("type");
+    server["name"] = server_name.into();
+    server["env"] = env_keys
+        .iter()
+        .map(|key| json!({"name": key, "value": environment[*key]}))
+        .collect::<Vec<_>>()
+        .into();
+    Some(server)
+}
+
+/// Apply Codex `-c mcp_servers.<name>.*` overrides, pre-approved so Codex
+/// auto-review never spends an extra model call (~3s) approving local tools.
+pub(crate) fn configure_codex_mcp(
+    command: &mut std::process::Command,
+    server_name: &str,
+    server: &Value,
+    env_keys: &[&str],
+) {
+    for (key, value) in [
+        ("command", server["command"].clone()),
+        ("args", server["args"].clone()),
+        ("env_vars", json!(env_keys)),
+        ("default_tools_approval_mode", json!("approve")),
+    ] {
+        // JSON's strings and arrays are valid TOML literals for these values.
+        command.args(["-c", &format!("mcp_servers.{server_name}.{key}={value}")]);
+    }
+}
+
 /// ACP's stdio server shape, which names the server and passes its env.
 pub fn acp_server(
     mono: Option<&crate::agent::MonoContext>,
     environment: &HashMap<String, String>,
 ) -> Option<Value> {
-    let mut server = mcp_server(mono, environment)?;
-    server.as_object_mut()?.remove("type");
-    server["name"] = MCP_SERVER.into();
-    server["env"] = ENV_KEYS
-        .iter()
-        .map(|key| json!({"name":key,"value":environment[*key]}))
-        .collect::<Vec<_>>()
-        .into();
-    Some(server)
+    let server = mcp_server(mono, environment)?;
+    to_acp_mcp(MCP_SERVER, server, &ENV_KEYS, environment)
 }
 
 pub fn configure_codex(
@@ -338,20 +380,8 @@ pub fn configure_codex(
     mono: Option<&crate::agent::MonoContext>,
     environment: &HashMap<String, String>,
 ) {
-    let Some(server) = mcp_server(mono, environment) else {
-        return;
-    };
-    for (key, value) in [
-        ("command", server["command"].clone()),
-        ("args", server["args"].clone()),
-        ("env_vars", json!(ENV_KEYS)),
-        // The app checks every call against the Mono's own capability and
-        // projects. Without this, Codex's auto-review spends a model call
-        // (~3s) approving each one.
-        ("default_tools_approval_mode", json!("approve")),
-    ] {
-        // JSON's strings and arrays are valid TOML literals for these values.
-        command.args(["-c", &format!("mcp_servers.{MCP_SERVER}.{key}={value}")]);
+    if let Some(server) = mcp_server(mono, environment) {
+        configure_codex_mcp(command, MCP_SERVER, &server, &ENV_KEYS);
     }
 }
 
@@ -416,8 +446,10 @@ fn mcp_response(request: Value) -> Option<Value> {
     })
 }
 
-/// Runs before GUI initialization. stdout carries MCP JSON-RPC frames only.
-pub fn mcp_stdio() -> Result<(), String> {
+/// Shared line-delimited JSON-RPC stdio loop for monoBOT's built-in MCP servers.
+pub(crate) fn serve_mcp_stdio(
+    mut respond: impl FnMut(Value) -> Option<Value>,
+) -> Result<(), String> {
     const MAX_FRAME: usize = 4 * 1024 * 1024;
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
@@ -434,7 +466,7 @@ pub fn mcp_stdio() -> Result<(), String> {
             return Err("Oversized or incomplete MCP frame".into());
         }
         let response = match serde_json::from_str(&line) {
-            Ok(request) => mcp_response(request),
+            Ok(request) => respond(request),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -445,6 +477,11 @@ pub fn mcp_stdio() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
     }
+}
+
+/// Runs before GUI initialization. stdout carries MCP JSON-RPC frames only.
+pub fn mcp_stdio() -> Result<(), String> {
+    serve_mcp_stdio(mcp_response)
 }
 
 #[cfg(test)]

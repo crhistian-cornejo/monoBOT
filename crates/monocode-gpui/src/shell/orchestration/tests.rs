@@ -764,7 +764,12 @@ fn a_role_pinned_to_a_harness_the_run_lacks_sends_swarm_back(cx: &mut TestAppCon
 #[gpui::test]
 fn a_chat_hands_a_large_task_to_chief_whose_monos_report_back_once(cx: &mut TestAppContext) {
     let (window, requester, _dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     // The user's own code mono, the only kind a run gives work to.
     let tester = window
         .update(cx, |shell, _, cx| {
@@ -996,7 +1001,12 @@ fn a_swarm_card_opens_its_board_before_any_agent_and_after_the_panel_closed(
 #[gpui::test]
 fn a_thread_handed_to_its_crew_starts_chief_on_its_latest_request(cx: &mut TestAppContext) {
     let (window, requester, _dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     // Nothing asked yet: nothing to hand over.
     window
         .update(cx, |shell, window, cx| {
@@ -1033,7 +1043,12 @@ fn a_thread_handed_to_its_crew_starts_chief_on_its_latest_request(cx: &mut TestA
 #[gpui::test]
 fn a_new_request_is_told_the_chats_earlier_chief_run_is_still_open(cx: &mut TestAppContext) {
     let (window, requester, _dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     window
         .update(cx, |shell, window, cx| {
             shell.ensure_right_panel(window, cx);
@@ -1093,7 +1108,12 @@ fn tester(window: &WindowHandle<Shell>, cx: &mut TestAppContext) -> String {
 #[gpui::test]
 fn a_chat_gives_monos_tasks_only_when_one_is_free_and_never_from_a_worker(cx: &mut TestAppContext) {
     let (window, chat, _dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     let task = json!({"mono": "Tester", "task": "Run the tests in src"});
     // No monos: nothing is invented, and the temporary worker is named.
     let none = window
@@ -1256,7 +1276,12 @@ fn a_finished_mono_task_reaches_the_chat_that_gave_it_once(cx: &mut TestAppConte
 #[gpui::test]
 fn a_temporary_worker_never_uses_a_shared_checkout(cx: &mut TestAppContext) {
     let (window, chat, dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     let input = json!({"title": "Fix README", "task": "Fix the README"});
     let folder = dir.path().to_string_lossy().into_owned();
     let reply = window
@@ -1285,7 +1310,12 @@ fn a_temporary_worker_never_uses_a_shared_checkout(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_temporary_worker_belongs_to_its_chat_and_never_joins_the_roster(cx: &mut TestAppContext) {
     let (window, chat, _dir) = shell(cx);
-    cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
+    cx.update(|cx| {
+        cx.set_global(crate::settings::Preferences {
+            chief_offer: true,
+            ..Default::default()
+        })
+    });
     let input = json!({"title": "Fix README", "task": "Fix the README and say how you checked"});
     let started = window
         .update(cx, |shell, window, cx| {

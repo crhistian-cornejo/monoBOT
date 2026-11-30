@@ -285,6 +285,8 @@ pub fn launch_settings(
     settings.operator = false;
     settings.operator_enabled = false;
     settings.orchestrator = false;
+    settings.delegate_offer = false;
+    settings.delegated_by = None;
     settings.plan = false;
     settings.environment.clear();
     settings.attachments.clear();

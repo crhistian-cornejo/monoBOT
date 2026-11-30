@@ -127,6 +127,14 @@ impl Protocol {
         ) {
             list.push(app);
         }
+        if let (Some(list), Some(delegate)) = (
+            servers.as_array_mut(),
+            (!settings.text_only)
+                .then(|| crate::orchestration::delegate::acp_server(&settings.environment))
+                .flatten(),
+        ) {
+            list.push(delegate);
+        }
         if !settings.text_only {
             let bot_connectors = settings
                 .mono
@@ -251,28 +259,35 @@ impl Protocol {
         let seconds = if self.probe {
             match (self.request.kind, stage) {
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
-                (Kind::Cursor | Kind::Grok | Kind::Antigravity, _) => Some(12),
-                (Kind::Hermes, _) => Some(20),
-                (Kind::Devin, _) => Some(30),
+                (Kind::Cursor | Kind::Grok, _) => Some(12),
+                (Kind::Antigravity | Kind::Hermes, _) => Some(20),
+                (Kind::Devin, _) => Some(35),
                 _ => None,
             }
         } else {
             match (self.request.kind, stage) {
                 (Kind::Cursor, _) => None,
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Initialize) => Some(12),
-                (Kind::Hermes | Kind::Devin, Stage::Initialize) => Some(20),
+                (Kind::Grok | Kind::Fx, Stage::Initialize) => Some(12),
+                (Kind::Antigravity, Stage::Initialize) => Some(30),
+                (Kind::Hermes, Stage::Initialize) => Some(20),
+                (Kind::Devin, Stage::Initialize) => Some(35),
                 (Kind::Grok, Stage::Authenticate) => Some(15),
                 (Kind::Devin, Stage::Authenticate) => {
                     Some(if params["_meta"]["api_key"].is_string() {
-                        20
+                        25
                     } else {
                         300
                     })
                 }
-                (Kind::Devin, Stage::New) if self.probe => Some(30),
+                (Kind::Devin, Stage::New) if self.probe => Some(35),
+                (Kind::Devin | Kind::Antigravity, Stage::New | Stage::Load | Stage::Resume) => {
+                    Some(60)
+                }
                 (_, Stage::New | Stage::Load | Stage::Resume) => Some(45),
-                (Kind::Grok | Kind::Fx | Kind::Antigravity, Stage::Configure) => Some(15),
-                (Kind::Hermes | Kind::Devin, Stage::Configure) => Some(20),
+                (Kind::Grok | Kind::Fx, Stage::Configure) => Some(15),
+                (Kind::Antigravity, Stage::Configure) => Some(25),
+                (Kind::Hermes, Stage::Configure) => Some(20),
+                (Kind::Devin, Stage::Configure) => Some(30),
                 (_, Stage::Prompt) => Some(30 * 60),
                 (Kind::Devin, Stage::ThoughtProbe) => Some(5),
                 (Kind::Devin, Stage::DeleteProbe) => Some(30),
@@ -682,7 +697,12 @@ impl Protocol {
                 let lower = detail.to_lowercase();
                 let devin_missing = lower.contains("unknown session")
                     || lower.contains("no such session")
-                    || (lower.contains("session") && lower.contains("not found"));
+                    || lower.contains("invalid session")
+                    || lower.contains("session expired")
+                    || lower.contains("session closed")
+                    || lower.contains("could not load session")
+                    || (lower.contains("session")
+                        && (lower.contains("not found") || lower.contains("does not exist")));
                 let replace = match kind {
                     Kind::Cursor | Kind::Grok | Kind::Fx | Kind::Hermes | Kind::Droid => true,
                     Kind::Antigravity => !timed_out,
@@ -716,31 +736,47 @@ impl Protocol {
                     }
                     return self.acp_next(stdin);
                 }
-                // Grok/fx tolerate unsupported configuration methods; broken
-                // transports and request timeouts still retire the child.
-                if matches!(kind, Kind::Grok | Kind::Fx)
+                // Grok, fx, Devin and Antigravity tolerate unsupported or renamed
+                // configuration options; broken transports, auth errors and
+                // request timeouts still fail the turn.
+                let lower = detail.to_lowercase();
+                if matches!(kind, Kind::Grok | Kind::Fx | Kind::Devin | Kind::Antigravity)
                     && !timed_out
-                    && !["timed out", "not running", "exited", "closed", "pipe"]
-                        .iter()
-                        .any(|marker| detail.to_lowercase().contains(marker))
+                    && ![
+                        "timed out",
+                        "not running",
+                        "exited",
+                        "closed",
+                        "pipe",
+                        "unauthori",
+                        "unauthenticat",
+                        "login",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|marker| lower.contains(marker))
                 {
                     return self.acp_next(stdin);
                 }
             }
             _ => {}
         }
-        if kind == Kind::Droid {
-            let lower = detail.to_lowercase();
-            if lower.contains("auth")
-                || lower.contains("login")
-                || lower.contains("sign in")
-                || lower.contains("credential")
-                || lower.contains("unauthori")
-            {
-                return Err(format!(
-                    "{}: {detail}\n\nRun `droid` once in Terminal to sign in to Factory, then retry.",
-                    kind.label()
-                ));
+        let lower = detail.to_lowercase();
+        let auth_issue = lower.contains("auth")
+            || lower.contains("login")
+            || lower.contains("sign in")
+            || lower.contains("credential")
+            || lower.contains("unauthori")
+            || lower.contains("expired token");
+        if auth_issue {
+            let hint = match kind {
+                Kind::Droid => Some("Run `droid` once in Terminal to sign in to Factory, then retry."),
+                Kind::Devin => Some("Run `devin auth login` in Terminal (or set DEVIN_API_KEY), then retry."),
+                Kind::Antigravity => Some("Run `agy auth login` in Terminal, then retry."),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                return Err(format!("{}: {detail}\n\n{hint}", kind.label()));
             }
         }
         // A JSON-RPC failure is not evidence that the user needs to log in.
@@ -811,11 +847,19 @@ impl Protocol {
                     self.approvals
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
                     let read = matches!(kind, Some("read" | "search"));
+                    let is_delegate_mcp =
+                        crate::orchestration::delegate::configured(&self.request.settings.environment)
+                            && (known.is_some_and(|t| {
+                                crate::tool::delegate_tool(&t.name).is_some()
+                            }) || tool["title"].as_str().is_some_and(|t| {
+                                crate::tool::delegate_tool(t).is_some()
+                            }));
                     let planning = self.probe
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;
                     let access = self.request.settings.access;
-                    let auto = self.request.kind == Kind::Fx
+                    let auto = is_delegate_mcp
+                        || self.request.kind == Kind::Fx
                         || access == AccessMode::FullAccess
                         || (access == AccessMode::Auto
                             && self.request.kind != Kind::Antigravity
@@ -839,7 +883,7 @@ impl Protocol {
                         self.respond(
                             Control {
                                 id,
-                                decision: if (planning && !read) || self.probe {
+                                decision: if (planning && !read && !is_delegate_mcp) || self.probe {
                                     Decision::Deny
                                 } else if self.request.kind == Kind::Fx && !planning {
                                     Decision::Session

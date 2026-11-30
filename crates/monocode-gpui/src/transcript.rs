@@ -1972,6 +1972,7 @@ impl TranscriptView {
         let from = self.source.iter().rposition(|r| r.is_prompt()).unwrap_or(0);
         if self.source.is_empty() {
             self.rows.clear();
+            self.invalidate_native_subagents();
             self.messages.clear();
             self.push_pending(0);
             self.list.reset(self.rows.len() + 1);
@@ -2934,6 +2935,7 @@ impl TranscriptView {
             HashSet::new()
         };
         self.streaming = streaming;
+        self.invalidate_native_subagents();
         if streaming {
             self.active_provider_turn_id = None;
             self.live_start = self.source.len();
@@ -4456,6 +4458,7 @@ impl TranscriptView {
         };
         self.phase_toggle = None;
         self.rows.extend(merged);
+        self.invalidate_native_subagents();
         self.windowed_phases = self
             .rows
             .iter()

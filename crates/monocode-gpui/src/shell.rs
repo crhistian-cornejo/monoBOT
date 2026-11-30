@@ -10,6 +10,7 @@ mod classic_surface_tests;
 mod classic_surfaces;
 #[cfg(test)]
 mod close_tests;
+mod delegation;
 mod file_panes;
 mod github_star;
 mod idle_agents;
@@ -641,6 +642,11 @@ pub(crate) struct Shell {
     app_pending: HashSet<(i64, String)>,
     orchestrations: HashMap<i64, orchestration::Live>,
     orchestration_control: orchestration::Control,
+    /// Simple T3-Code-style coding subagents (`monocode_delegate` MCP server).
+    delegations: delegation::Delegations,
+    /// Deferred Subagent Bar navigation needing `&mut Window`.
+    pending_delegation_inspect: Option<(i64, i64)>,
+    pending_delegation_return: Option<i64>,
     /// Each lead's last orchestration, whose agents hang under it in the sidebar.
     orchestration_summaries: HashMap<i64, monocode_core::orchestration::Summary>,
     /// Chief's summaries waiting for the chat that handed it the work, by
@@ -1066,6 +1072,22 @@ impl Shell {
         });
         let worktree_focus = workspace.worktree_focus.clone();
         let session_worktrees = sidebar_metadata.worktrees;
+        let delegation_checkouts: HashMap<i64, String> = summaries
+            .iter()
+            .map(|s| {
+                let checkout = session_worktrees
+                    .get(&s.id)
+                    .and_then(|wt| wt.clone())
+                    .unwrap_or_else(|| s.cwd.clone());
+                (s.id, checkout)
+            })
+            .collect();
+        let (delegations, delegation_cleanup, delegation_dirty_parents) =
+            delegation::Delegations::restore(
+                sidebar_metadata.delegations,
+                sidebar_metadata.delegation_reports,
+                &delegation_checkouts,
+            );
         let notification_state = notifications::State::new(&workspace, store.clone(), cx);
         let classic_session_search = classic_sidebar::session_search(cx);
         let classic_search_subscription =
@@ -1086,6 +1108,9 @@ impl Shell {
             app_pending: HashSet::new(),
             orchestrations: orchestration::restore(sidebar_metadata.orchestration_runs),
             orchestration_control: Default::default(),
+            delegations,
+            pending_delegation_inspect: None,
+            pending_delegation_return: None,
             orchestration_summaries: sidebar_metadata.orchestrations,
             chief_reports: sidebar_metadata.chief_reports,
             mono_handoffs: HashMap::new(),
@@ -1289,6 +1314,21 @@ impl Shell {
             latest_state,
             render_passes: 0,
         };
+        for parent in delegation_dirty_parents {
+            this.save_delegations(parent, cx);
+        }
+        if !delegation_cleanup.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    for (checkout, worker) in delegation_cleanup {
+                        monocode_core::orchestration::isolation::remove_unreviewed_if_unchanged(
+                            std::path::Path::new(&checkout),
+                            &worker,
+                        );
+                    }
+                })
+                .detach();
+        }
         if !cfg!(test) {
             this.scan_external_editors(cx);
         }
@@ -1525,6 +1565,7 @@ impl Shell {
                 }
                 this.sync_search_session(id, cx);
                 this.orchestration_session_changed(id, cx);
+                this.delegation_session_changed(id, cx);
                 this.automation_session_changed(id, cx);
                 this.sync_review_locks(cx);
                 this.refresh_session_mark(id, cx);
@@ -1565,6 +1606,7 @@ impl Shell {
                 }
             }));
         self.observe_orchestration(&view, id, cx);
+        self.observe_delegation(&view, id, cx);
         self.observe_session_folders(&view, id, cx);
         self.sessions.insert(id, view);
         if !self.order.contains(&id) {
@@ -1608,10 +1650,14 @@ impl Shell {
             // only finishing its save, so it must not announce a completed turn.
             self.busy_sessions.remove(&id);
             self.unseen_finished.remove(&id);
-        } else if self.busy_sessions.remove(&id) && !focused && !session.summary.archived {
+        } else if self.busy_sessions.remove(&id)
+            && !focused
+            && !session.summary.archived
+            && !self.is_delegated_child(id)
+        {
             self.unseen_finished.insert(id);
         }
-        if focused || session.summary.archived {
+        if focused || session.summary.archived || self.is_delegated_child(id) {
             self.unseen_finished.remove(&id);
         }
         let state = if busy {
@@ -1622,7 +1668,7 @@ impl Shell {
             MarkState::Idle
         };
         // A blocked turn is still busy, but the tab asks for attention first.
-        let attention = session.needs_approval();
+        let attention = session.needs_approval() || self.has_delegated_child_needing_input(id);
         let tab_state = if attention {
             MarkState::Attention
         } else {
@@ -1991,6 +2037,14 @@ impl Shell {
             panel
         });
         let explorer = panel.read(cx).explorer.clone();
+        let agents_pane = panel.read(cx).agents.clone();
+        self.observations.push(cx.subscribe(
+            &agents_pane,
+            |this, _, event: &crate::agents_pane::InspectDelegated, cx| {
+                this.pending_delegation_inspect = Some((event.parent, event.child));
+                cx.notify();
+            },
+        ));
         self.observations.push(cx.subscribe(
             &explorer,
             |this, _, event: &crate::explorer::FileActionError, cx| {
@@ -7107,6 +7161,7 @@ impl Shell {
                 && s.summary.cwd == self.workspace.project
                 && s.summary.has_messages
                 && !self.orchestration_worker(id)
+                && !self.is_delegated_child(id)
                 && self.in_sidebar_worktree_scope(id, cx)
         };
         let shown: HashSet<_> = self
@@ -8856,6 +8911,7 @@ impl Render for Shell {
             self.open_review(tab, window, cx);
         }
         self.open_orchestration_agents_requested(window, cx);
+        self.open_delegation_requested(window, cx);
         // Native fullscreen transitions resize the window, which redraws it.
         self.fullscreen = window.is_fullscreen();
         self.window_controls = corner_controls_width(window);

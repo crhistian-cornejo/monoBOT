@@ -84,6 +84,12 @@ pub fn act(
     super::input::act_known(udid, action, body, Duration::from_secs(60))
 }
 
+/// Pre-warm the device's runner in the background so the first tap/swipe lands
+/// without waiting for runner startup.
+pub fn warm(udid: &str) -> Result<(), String> {
+    super::input::warm(udid)
+}
+
 /// Turns the device; the runner sets the orientation through XCUIDevice.
 pub fn rotate(udid: &str, to: Orientation) -> Result<(), String> {
     act(

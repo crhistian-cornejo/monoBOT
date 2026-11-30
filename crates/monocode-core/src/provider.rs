@@ -552,6 +552,17 @@ impl Protocol {
                             )
                             .into();
                         }
+                        if crate::orchestration::delegate::configured(
+                            &self.request.settings.environment,
+                        ) && !self.request.settings.text_only
+                        {
+                            params["developerInstructions"] = format!(
+                                "{}\n\n{}",
+                                params["developerInstructions"].as_str().unwrap_or_default(),
+                                crate::orchestration::delegate::instructions(true, None, false)
+                            )
+                            .into();
+                        }
                         if let Some(mono) = self
                             .request
                             .settings
@@ -1511,6 +1522,10 @@ fn run_operation(
         Kind::Codex => {
             command.arg("app-server");
             crate::visual_bridge::configure_codex(&mut command, &request.settings.environment);
+            crate::orchestration::delegate::configure_codex(
+                &mut command,
+                &request.settings.environment,
+            );
             crate::mono::bridge::configure_codex(
                 &mut command,
                 request.settings.mono.as_ref(),
@@ -1631,12 +1646,23 @@ fn run_operation(
                     crate::mono::bridge::mcp_server(settings.mono.as_ref(), &settings.environment)
                 })
                 .flatten();
+            let delegate_server = (!settings.text_only)
+                .then(|| crate::orchestration::delegate::mcp_server(&settings.environment))
+                .flatten();
             let mut servers = serde_json::Map::new();
             if let Some(server) = app_server {
                 servers.insert(crate::mono::bridge::MCP_SERVER.into(), server);
                 allowed.push(crate::mono::bridge::CLAUDE_ALLOWED_TOOLS);
             }
             let mut system = Vec::new();
+            if let Some(server) = delegate_server {
+                servers.insert(
+                    crate::orchestration::delegate::MCP_SERVER.into(),
+                    server,
+                );
+                allowed.push(crate::orchestration::delegate::CLAUDE_ALLOWED_TOOLS);
+                system.push(crate::orchestration::delegate::instructions(true, None, true));
+            }
             if let Some(mono) = settings.mono.as_ref().filter(|_| !settings.text_only) {
                 system.push(crate::mono::instructions(&mono.mono, &mono.executable));
             }
@@ -1779,306 +1805,345 @@ fn run_operation(
         return Err("Stopped".into());
     }
     let eligible = !probe && !command_probe && !request.settings.text_only;
-    let cached = eligible
-        .then(|| parked::take(&parked::key(&request)))
-        .flatten();
-    let (mut wire, mut protocol, warm) = if let Some(cached) = cached {
-        let mut protocol = Protocol::new(request);
-        protocol.acp = cached.protocol.acp;
-        protocol.pi = cached.protocol.pi;
-        protocol.previous_turn = cached.protocol.active_turn;
-        (cached.wire, protocol, true)
-    } else {
-        if eligible {
-            // A new process supersedes older warm launch configurations and
-            // any cancelled process still draining for this provider binding.
-            parked::discard_session(&request);
+    let mut try_warm = eligible;
+    let mut request = Some(request);
+    loop {
+        let cached = try_warm
+            .then(|| {
+                request
+                    .as_ref()
+                    .and_then(|req| parked::take(&parked::key(req)))
+            })
+            .flatten();
+        try_warm = false;
+        // Keep a backup Request only when reusing a warm parked process so we
+        // can transparently retry cold once if the warm pipe died while idle.
+        let retry_request = cached.is_some().then(|| request.as_ref().unwrap().clone());
+        let current_request = request.take().unwrap();
+        let (mut wire, mut protocol, warm) = if let Some(cached) = cached {
+            let mut protocol = Protocol::new(current_request);
+            protocol.acp = cached.protocol.acp;
+            protocol.pi = cached.protocol.pi;
+            protocol.previous_turn = cached.protocol.active_turn;
+            (cached.wire, protocol, true)
+        } else {
+            if eligible {
+                // A new process supersedes older warm launch configurations and
+                // any cancelled process still draining for this provider binding.
+                parked::discard_session(&current_request);
+            }
+            (
+                parked::Wire::spawn(&mut command, &current_request)?,
+                Protocol::new(current_request),
+                false,
+            )
+        };
+        let rx = &wire.rx;
+        let tail = &wire.tail;
+        let mut stdin = &mut wire.stdin;
+        let mut pending = batch::Batch::default();
+        if !warm {
+            if let Some(id) = claude_new_session.as_ref() {
+                protocol.request.provider_id = Some(id.clone());
+                pending.push(Event::SessionId(id.clone()));
+            }
         }
-        (
-            parked::Wire::spawn(&mut command, &request)?,
-            Protocol::new(request),
-            false,
-        )
-    };
-    let rx = &wire.rx;
-    let tail = &wire.tail;
-    let mut stdin = &mut wire.stdin;
-    let mut pending = batch::Batch::default();
-    if let Some(id) = claude_new_session {
-        protocol.request.provider_id = Some(id.clone());
-        pending.push(Event::SessionId(id));
-    }
-    let mut stop_confirmed = false;
-    let mut command_output = CommandOutput::default();
-    let result = (|| {
-        protocol.probe = probe;
-        protocol.compact = compact;
-        protocol.command_probe = command_probe;
-        if warm {
-            if protocol.request.kind.is_acp() {
-                protocol.acp_resume_warm(&mut stdin)?;
+        let mut stop_confirmed = false;
+        let mut emitted_output = false;
+        let mut command_output = CommandOutput::default();
+        let result = (|| {
+            protocol.probe = probe;
+            protocol.compact = compact;
+            protocol.command_probe = command_probe;
+            if warm {
+                if protocol.request.kind.is_acp() {
+                    protocol.acp_resume_warm(&mut stdin)?;
+                } else if protocol.request.kind.is_pi() {
+                    protocol.pi_start(&mut stdin)?;
+                } else if protocol.request.kind == Kind::Codex {
+                    protocol.initialized = true;
+                    protocol.frame(json!({"id":1,"result":{}}), &mut stdin)?;
+                } else {
+                    protocol.follow_up_ready = true;
+                    protocol.frame(
+                        json!({"type":"control_response","response":{"request_id":"native-init"}}),
+                        &mut stdin,
+                    )?;
+                }
+            } else if protocol.request.kind.is_acp() {
+                protocol.acp_start(&mut stdin)?;
             } else if protocol.request.kind.is_pi() {
                 protocol.pi_start(&mut stdin)?;
             } else if protocol.request.kind == Kind::Codex {
-                protocol.initialized = true;
-                protocol.frame(json!({"id":1,"result":{}}), &mut stdin)?;
-            } else {
-                protocol.follow_up_ready = true;
-                protocol.frame(
-                    json!({"type":"control_response","response":{"request_id":"native-init"}}),
+                write_json(
                     &mut stdin,
+                    json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"monocode_native","title":"monoBOT","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}),
+                )?;
+            } else {
+                write_json(
+                    &mut stdin,
+                    json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
                 )?;
             }
-        } else if protocol.request.kind.is_acp() {
-            protocol.acp_start(&mut stdin)?;
-        } else if protocol.request.kind.is_pi() {
-            protocol.pi_start(&mut stdin)?;
-        } else if protocol.request.kind == Kind::Codex {
-            write_json(
-                &mut stdin,
-                json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"monocode_native","title":"monoBOT","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}),
-            )?;
-        } else {
-            write_json(
-                &mut stdin,
-                json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
-            )?;
-        }
-        let mut last_emit = Instant::now();
-        let started = Instant::now();
-        let mut ready_emitted = false;
-        let mut interrupted = false;
-        loop {
-            if cancel.load(Ordering::Relaxed) && !interrupted {
-                command_output.flush(&mut protocol, &mut pending);
-                interrupted = true;
-                if !protocol.interrupt(&mut stdin)? {
-                    return Err("Stopped".into());
-                }
-                if protocol.request.kind == Kind::Claude {
-                    return Err("Stopped".into());
-                }
-            }
-            if !interrupted {
-                if let Some(controls) = &controls {
-                    while let Ok(control) = controls.try_recv() {
-                        command_output.flush(&mut protocol, &mut pending);
-                        if let Decision::Steer(message) = control.decision {
-                            let id = message.id.clone();
-                            match protocol.steer(message, &mut stdin) {
-                                Ok(events) => pending.extend(events),
-                                Err(error) => pending.push(Event::FollowUpFailed { id, error }),
-                            }
-                        } else {
-                            protocol.respond(control, &mut stdin)?;
-                        }
-                    }
-                }
-                pending.extend(protocol.expire_steering());
-                pending.extend(protocol.lifecycle_tick(started, &mut stdin)?);
-                if protocol.ready() && !ready_emitted {
-                    ready_emitted = true;
-                    pending.push(Event::Ready);
-                }
-            }
-            if interrupted && protocol.request.kind.is_pi() {
-                let _ = protocol.pi_tick(&mut stdin);
-            }
-            if interrupted && protocol.done {
-                stop_confirmed = true;
-                return Err("Stopped".into());
-            }
-            if protocol.request.settings.text_only && started.elapsed() >= Duration::from_secs(45) {
-                return Err("Background text request timed out".into());
-            }
-            // Batched events go out within a tick; otherwise wait longer.
-            let wait = if pending.is_empty() && command_output.id.is_none() && !interrupted {
-                IDLE_WAIT
-            } else {
-                TICK
-            };
-            match rx.recv_timeout(wait) {
-                Ok(Ok(line)) => {
-                    let value: Value = match serde_json::from_slice(&line) {
-                        Ok(value) => value,
-                        // Some CLIs print startup banners before their NDJSON stream.
-                        Err(_)
-                            if !line
-                                .iter()
-                                .copied()
-                                .find(|b| !b.is_ascii_whitespace())
-                                .is_some_and(|b| b == b'{') =>
-                        {
-                            continue;
-                        }
-                        Err(e) => return Err(format!("Invalid provider JSON: {e}")),
-                    };
-                    if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
-                        let method = value["method"].as_str().unwrap_or("");
-                        let item = &value["params"]["item"];
-                        if !method.is_empty()
-                            && !method.ends_with("Delta")
-                            && !method.ends_with("/delta")
-                        {
-                            eprintln!(
-                                "provider-frame method={method} type={} status={} id={} output_bytes={} keys={:?} legacy={}",
-                                item["type"],
-                                item["status"],
-                                item["id"],
-                                item["aggregatedOutput"].as_str().map_or(0, str::len),
-                                value["params"]
-                                    .as_object()
-                                    .map(|o| o.keys().collect::<Vec<_>>()),
-                                value["params"]["msg"]["type"]
-                            );
-                        }
-                    }
-                    if interrupted {
-                        let reply_id = value["id"].as_str();
-                        let turn_id = value["params"]["turnId"]
-                            .as_str()
-                            .or_else(|| value["params"]["turn"]["id"].as_str());
-                        let terminal = matches!(
-                            value["method"].as_str(),
-                            Some("turn/completed" | "turn/aborted")
-                        ) && (turn_id.is_some()
-                            && turn_id == protocol.active_turn.as_deref()
-                            || turn_id.is_none() && protocol.previous_turn.is_none());
-                        let codex_ack = protocol.request.kind == Kind::Codex
-                            && (reply_id.is_some() && reply_id == protocol.interrupt_id.as_deref()
-                                || terminal);
-                        let claude_end =
-                            protocol.request.kind == Kind::Claude && claude_turn_result(&value);
-                        if codex_ack || claude_end {
-                            stop_confirmed = value.get("error").is_none_or(Value::is_null);
-                            if terminal || claude_end {
-                                protocol.done = true;
-                            }
-                            return Err("Stopped".into());
-                        }
-                    }
-                    let events = if !interrupted
-                        && command_output.ingest(&value, &mut protocol, &mut pending)
-                    {
-                        Vec::new()
-                    } else {
-                        command_output.flush(&mut protocol, &mut pending);
-                        match protocol.frame(value, &mut stdin) {
-                            Ok(events) => events,
-                            Err(_) if interrupted => return Err("Stopped".into()),
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    for event in events {
-                        if controls.is_none() || interrupted {
-                            if let Event::Approval(approval) = &event {
-                                protocol.respond(
-                                    Control {
-                                        id: approval.id.clone(),
-                                        decision: Decision::Deny,
-                                    },
-                                    &mut stdin,
-                                )?;
-                            }
-                            if let Event::Question(question) = &event {
-                                protocol.respond(
-                                    Control {
-                                        id: question.id.clone(),
-                                        decision: Decision::Deny,
-                                    },
-                                    &mut stdin,
-                                )?;
-                            }
-                        }
-                        if interrupted {
-                            continue;
-                        }
-                        if let Event::SessionId(id) = &event {
-                            protocol.request.provider_id = Some(id.clone());
-                        }
-                        pending.push(event);
-                    }
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if interrupted {
+            let mut last_emit = Instant::now();
+            let started = Instant::now();
+            let mut ready_emitted = false;
+            let mut interrupted = false;
+            loop {
+                if cancel.load(Ordering::Relaxed) && !interrupted {
+                    command_output.flush(&mut protocol, &mut pending);
+                    interrupted = true;
+                    if !protocol.interrupt(&mut stdin)? {
                         return Err("Stopped".into());
                     }
-                    return Err(format!(
-                        "Provider exited before completing the turn. {}",
-                        String::from_utf8_lossy(&tail.lock().unwrap())
-                    ));
+                    if protocol.request.kind == Kind::Claude {
+                        return Err("Stopped".into());
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if last_emit.elapsed() >= TICK || pending.full(BATCH_BYTES) || protocol.done {
-                command_output.flush(&mut protocol, &mut pending);
-                if !pending.is_empty() {
-                    emit(pending.take())?;
-                    last_emit = Instant::now();
+                if !interrupted {
+                    if let Some(controls) = &controls {
+                        while let Ok(control) = controls.try_recv() {
+                            command_output.flush(&mut protocol, &mut pending);
+                            if let Decision::Steer(message) = control.decision {
+                                let id = message.id.clone();
+                                match protocol.steer(message, &mut stdin) {
+                                    Ok(events) => pending.extend(events),
+                                    Err(error) => pending.push(Event::FollowUpFailed { id, error }),
+                                }
+                            } else {
+                                protocol.respond(control, &mut stdin)?;
+                            }
+                        }
+                    }
+                    pending.extend(protocol.expire_steering());
+                    pending.extend(protocol.lifecycle_tick(started, &mut stdin)?);
+                    if protocol.ready() && !ready_emitted {
+                        ready_emitted = true;
+                        pending.push(Event::Ready);
+                    }
                 }
-            }
-            // A visual publication may arrive while the provider is waiting
-            // for its tool result and therefore emits no stream events.
-            if crate::visual_bridge::configured(&protocol.request.settings.environment) {
-                emit(Vec::new())?;
-            }
-            if protocol.done {
-                if interrupted {
+                if interrupted && protocol.request.kind.is_pi() {
+                    let _ = protocol.pi_tick(&mut stdin);
+                }
+                if interrupted && protocol.done {
                     stop_confirmed = true;
                     return Err("Stopped".into());
                 }
-                return Ok(protocol.catalog_result.take());
+                if protocol.request.settings.text_only
+                    && started.elapsed() >= Duration::from_secs(45)
+                {
+                    return Err("Background text request timed out".into());
+                }
+                // Batched events go out within a tick; otherwise wait longer.
+                let wait = if pending.is_empty() && command_output.id.is_none() && !interrupted {
+                    IDLE_WAIT
+                } else {
+                    TICK
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(Ok(line)) => {
+                        let value: Value = match serde_json::from_slice(&line) {
+                            Ok(value) => value,
+                            // Some CLIs print startup banners before their NDJSON stream.
+                            Err(_)
+                                if !line
+                                    .iter()
+                                    .copied()
+                                    .find(|b| !b.is_ascii_whitespace())
+                                    .is_some_and(|b| b == b'{') =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(format!("Invalid provider JSON: {e}")),
+                        };
+                        if std::env::var_os("MONOCODE_NATIVE_TRACE").is_some() {
+                            let method = value["method"].as_str().unwrap_or("");
+                            let item = &value["params"]["item"];
+                            if !method.is_empty()
+                                && !method.ends_with("Delta")
+                                && !method.ends_with("/delta")
+                            {
+                                eprintln!(
+                                    "provider-frame method={method} type={} status={} id={} output_bytes={} keys={:?} legacy={}",
+                                    item["type"],
+                                    item["status"],
+                                    item["id"],
+                                    item["aggregatedOutput"].as_str().map_or(0, str::len),
+                                    value["params"]
+                                        .as_object()
+                                        .map(|o| o.keys().collect::<Vec<_>>()),
+                                    value["params"]["msg"]["type"]
+                                );
+                            }
+                        }
+                        if interrupted {
+                            let reply_id = value["id"].as_str();
+                            let turn_id = value["params"]["turnId"]
+                                .as_str()
+                                .or_else(|| value["params"]["turn"]["id"].as_str());
+                            let terminal = matches!(
+                                value["method"].as_str(),
+                                Some("turn/completed" | "turn/aborted")
+                            ) && (turn_id.is_some()
+                                && turn_id == protocol.active_turn.as_deref()
+                                || turn_id.is_none() && protocol.previous_turn.is_none());
+                            let codex_ack = protocol.request.kind == Kind::Codex
+                                && (reply_id.is_some()
+                                    && reply_id == protocol.interrupt_id.as_deref()
+                                    || terminal);
+                            let claude_end = protocol.request.kind == Kind::Claude
+                                && claude_turn_result(&value);
+                            if codex_ack || claude_end {
+                                stop_confirmed = value.get("error").is_none_or(Value::is_null);
+                                if terminal || claude_end {
+                                    protocol.done = true;
+                                }
+                                return Err("Stopped".into());
+                            }
+                        }
+                        let events = if !interrupted
+                            && command_output.ingest(&value, &mut protocol, &mut pending)
+                        {
+                            Vec::new()
+                        } else {
+                            command_output.flush(&mut protocol, &mut pending);
+                            match protocol.frame(value, &mut stdin) {
+                                Ok(events) => events,
+                                Err(_) if interrupted => return Err("Stopped".into()),
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        for event in events {
+                            if controls.is_none() || interrupted {
+                                if let Event::Approval(approval) = &event {
+                                    protocol.respond(
+                                        Control {
+                                            id: approval.id.clone(),
+                                            decision: Decision::Deny,
+                                        },
+                                        &mut stdin,
+                                    )?;
+                                }
+                                if let Event::Question(question) = &event {
+                                    protocol.respond(
+                                        Control {
+                                            id: question.id.clone(),
+                                            decision: Decision::Deny,
+                                        },
+                                        &mut stdin,
+                                    )?;
+                                }
+                            }
+                            if interrupted {
+                                continue;
+                            }
+                            if let Event::SessionId(id) = &event {
+                                protocol.request.provider_id = Some(id.clone());
+                            }
+                            if matches!(
+                                &event,
+                                Event::Text(..)
+                                    | Event::Reasoning(..)
+                                    | Event::Tool(..)
+                                    | Event::Approval(..)
+                                    | Event::Question(..)
+                                    | Event::Done
+                            ) {
+                                emitted_output = true;
+                            }
+                            pending.push(event);
+                        }
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if interrupted {
+                            return Err("Stopped".into());
+                        }
+                        return Err(format!(
+                            "Provider exited before completing the turn. {}",
+                            String::from_utf8_lossy(&tail.lock().unwrap())
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if last_emit.elapsed() >= TICK || pending.full(BATCH_BYTES) || protocol.done {
+                    command_output.flush(&mut protocol, &mut pending);
+                    if !pending.is_empty() {
+                        emit(pending.take())?;
+                        last_emit = Instant::now();
+                    }
+                }
+                // A visual publication may arrive while the provider is waiting
+                // for its tool result and therefore emits no stream events.
+                if crate::visual_bridge::configured(&protocol.request.settings.environment) {
+                    emit(Vec::new())?;
+                }
+                if protocol.done {
+                    if interrupted {
+                        stop_confirmed = true;
+                        return Err("Stopped".into());
+                    }
+                    return Ok(protocol.catalog_result.take());
+                }
+                if command_probe && started.elapsed() > Duration::from_secs(45) {
+                    return Err("Command discovery timed out".into());
+                }
+                let discovery_timeout = match protocol.request.kind {
+                    Kind::Cursor | Kind::Grok => Some(15),
+                    Kind::Hermes => Some(30),
+                    Kind::Pi | Kind::Omp => Some(45),
+                    Kind::Antigravity => None,
+                    _ => Some(60),
+                };
+                if probe
+                    && discovery_timeout
+                        .is_some_and(|seconds| started.elapsed() > Duration::from_secs(seconds))
+                {
+                    return Err("Model discovery timed out".into());
+                }
             }
-            if command_probe && started.elapsed() > Duration::from_secs(45) {
-                return Err("Command discovery timed out".into());
-            }
-            let discovery_timeout = match protocol.request.kind {
-                Kind::Cursor | Kind::Grok => Some(15),
-                Kind::Hermes => Some(30),
-                Kind::Pi | Kind::Omp => Some(45),
-                Kind::Antigravity => None,
-                _ => Some(60),
-            };
-            if probe
-                && discovery_timeout
-                    .is_some_and(|seconds| started.elapsed() > Duration::from_secs(seconds))
-            {
-                return Err("Model discovery timed out".into());
+        })();
+        // A warm parked process (Claude, Devin, Antigravity, Codex) may have
+        // lost its upstream connection or pipe while idle. Retry once cold if
+        // nothing was emitted yet.
+        if warm && result.is_err() && !emitted_output && !cancel.load(Ordering::Relaxed) {
+            if let Some(fresh) = retry_request {
+                request = Some(fresh);
+                continue;
             }
         }
-    })();
-    // Cancellation can arrive while publishing an event batch. Its callback
-    // then returns Stopped before the next receive-loop iteration can interrupt.
-    if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
-        let _ = protocol.interrupt(&mut wire.stdin);
-    }
-    if cancel.load(Ordering::Relaxed) && protocol.done {
-        stop_confirmed = true;
-    }
-    if result.is_err() && !cancel.load(Ordering::Relaxed) {
-        if let Some(limit) = protocol.claude_usage_limit.take() {
-            pending.push(Event::UsageLimited(limit));
+        // Cancellation can arrive while publishing an event batch. Its callback
+        // then returns Stopped before the next receive-loop iteration can interrupt.
+        if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
+            let _ = protocol.interrupt(&mut wire.stdin);
         }
+        if cancel.load(Ordering::Relaxed) && protocol.done {
+            stop_confirmed = true;
+        }
+        if result.is_err() && !cancel.load(Ordering::Relaxed) {
+            if let Some(limit) = protocol.claude_usage_limit.take() {
+                pending.push(Event::UsageLimited(limit));
+            }
+        }
+        command_output.flush(&mut protocol, &mut pending);
+        if !pending.is_empty() {
+            let _ = emit(pending.take());
+        }
+        if eligible
+            && cancel.load(Ordering::Relaxed)
+            && !protocol.done
+            && protocol.request.kind != Kind::Antigravity
+            && protocol.interrupt_id.is_some()
+        {
+            parked::settle_cancelled(wire, protocol);
+        } else if eligible
+            && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
+                || (stop_confirmed && protocol.request.kind != Kind::Antigravity))
+        {
+            parked::put(wire, protocol);
+        }
+        return result;
     }
-    command_output.flush(&mut protocol, &mut pending);
-    if !pending.is_empty() {
-        let _ = emit(pending.take());
-    }
-    if eligible
-        && cancel.load(Ordering::Relaxed)
-        && !protocol.done
-        && protocol.request.kind != Kind::Antigravity
-        && protocol.interrupt_id.is_some()
-    {
-        parked::settle_cancelled(wire, protocol);
-    } else if eligible
-        && ((result.is_ok() && !cancel.load(Ordering::Relaxed))
-            || (stop_confirmed && protocol.request.kind != Kind::Antigravity))
-    {
-        parked::put(wire, protocol);
-    }
-    result
 }
 
 #[derive(Default)]
@@ -2216,7 +2281,8 @@ mod tests {
             .get("networkAccess")
             .is_none_or(|v| v != true));
         for set in [
-            (|s: &mut crate::agent::Settings| s.chief_offer = true) as fn(&mut _),
+            (|s: &mut crate::agent::Settings| s.delegate_offer = true) as fn(&mut _),
+            |s| s.chief_offer = true,
             |s| s.swarm_offer = true,
             |s| {
                 s.environment.insert(

@@ -110,6 +110,20 @@ impl SettingsView {
                 )],
             ),
             self.row(
+                Some("delegate-offer"),
+                false,
+                "Simple coding subagents",
+                Some("Let coding chats delegate cross-provider, background, or worktree subagents through a 4-tool MCP server (orchestrator_capabilities, delegate_task, task_status, task_cancel).".into()),
+                vec![self.toggle(
+                    "delegate-offer",
+                    "Simple coding subagents",
+                    p.delegate_offer,
+                    false,
+                    cx,
+                    |this, on, cx| this.update(cx, |p| p.delegate_offer = on),
+                )],
+            ),
+            self.row(
                 Some("swarm-offer"),
                 false,
                 "Let agents start swarms",

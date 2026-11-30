@@ -19,6 +19,7 @@ use gpui::{
     SharedString, Task, WeakEntity, Window, div, prelude::*, px,
 };
 use monocode_core::claude_runs::{Agent, Phase, Run, Scanner, Snapshot, State, Step};
+use monocode_core::orchestration::delegate::{ChildAgentItem, ChildSource, ChildStatus};
 use monocode_core::provider::Kind;
 use std::{
     collections::{HashMap, HashSet},
@@ -32,10 +33,16 @@ const HIDDEN_POLL: Duration = Duration::from_secs(6);
 
 /// The tab came or went: the chat in view started or lost its agents.
 pub(crate) struct AgentsChanged;
+/// User clicked a delegated coding subagent row in the Agents tab.
+pub(crate) struct InspectDelegated {
+    pub(crate) parent: i64,
+    pub(crate) child: i64,
+}
 
 pub(crate) struct AgentsPane {
     chat: Option<(i64, WeakEntity<Conversation>)>,
     snapshot: Snapshot,
+    delegated: Vec<ChildAgentItem>,
     shown: bool,
     scanner: Arc<Mutex<Scanner>>,
     /// The session folder found for `(home, provider id)`.
@@ -51,6 +58,7 @@ pub(crate) struct AgentsPane {
 }
 
 impl EventEmitter<AgentsChanged> for AgentsPane {}
+impl EventEmitter<InspectDelegated> for AgentsPane {}
 impl Focusable for AgentsPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -62,6 +70,7 @@ impl AgentsPane {
         Self {
             chat: None,
             snapshot: Snapshot::default(),
+            delegated: Vec::new(),
             shown: false,
             scanner: Arc::default(),
             dir: None,
@@ -74,7 +83,28 @@ impl AgentsPane {
 
     /// Whether the chat in view has any subagents or workflows to show.
     pub(crate) fn has_agents(&self) -> bool {
-        !self.snapshot.is_empty()
+        !self.snapshot.is_empty() || !self.delegated.is_empty()
+    }
+
+    /// Update the delegated coding subagents (`delegate_task`) belonging to `parent`.
+    pub(crate) fn set_delegated(
+        &mut self,
+        parent: i64,
+        items: Vec<ChildAgentItem>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat.as_ref().map(|(id, _)| *id) != Some(parent) {
+            return;
+        }
+        let had = self.has_agents();
+        if self.delegated != items {
+            self.delegated = items;
+            cx.notify();
+        }
+        if had != self.has_agents() {
+            cx.emit(AgentsChanged);
+        }
+        self.sync_dots(cx);
     }
 
     /// Follow chat `id`, or nothing.
@@ -89,6 +119,7 @@ impl AgentsPane {
         self.chat = chat;
         self.scanner = Arc::default();
         self.dir = None;
+        self.delegated.clear();
         self.toggled.clear();
         self.apply(Snapshot::default(), cx);
         self.restart(cx);
@@ -186,7 +217,12 @@ impl AgentsPane {
     /// One dots view for each mark that works now, and none for the rest.
     fn sync_dots(&mut self, cx: &mut Context<Self>) {
         let mut live: Vec<String> = Vec::new();
-        if self.snapshot.running() > 0 {
+        let delegated_running = self
+            .delegated
+            .iter()
+            .filter(|d| d.status == ChildStatus::Working)
+            .count();
+        if self.snapshot.running() + delegated_running > 0 {
             live.push(LIVE.into());
         }
         for run in &self.snapshot.runs {
@@ -203,6 +239,12 @@ impl AgentsPane {
             self.all_agents()
                 .filter(|a| a.state.active())
                 .map(|a| format!("agent:{}", a.id)),
+        );
+        live.extend(
+            self.delegated
+                .iter()
+                .filter(|d| d.status == ChildStatus::Working)
+                .map(|d| format!("del:{}", d.id)),
         );
         self.dots.retain(|key, _| live.contains(key));
         for key in live {
@@ -253,8 +295,10 @@ impl AgentsPane {
     /// `Agents`, then how many work and how many finished, the dots turning
     /// while any works.
     fn header(&self) -> AnyElement {
-        let running = self.snapshot.running();
-        let settled = self.all_agents().filter(|a| !a.state.active()).count();
+        let running = self.snapshot.running()
+            + self.delegated.iter().filter(|d| d.status.active()).count();
+        let settled = self.all_agents().filter(|a| !a.state.active()).count()
+            + self.delegated.iter().filter(|d| !d.status.active()).count();
         div()
             .id("agents-header")
             .flex_shrink_0()
@@ -866,6 +910,178 @@ fn elapsed(ms: u64) -> String {
     format!("{}h {:02}m", minutes / 60, minutes % 60)
 }
 
+impl AgentsPane {
+    fn delegated_row(&self, item: &ChildAgentItem, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("del:{}", item.id);
+        let mark = match item.status {
+            ChildStatus::Working => self.mark(&key, State::Running),
+            ChildStatus::NeedsInput => mark_slot(
+                icon("circle-alert", 13.)
+                    .text_color(crate::theme::warning())
+                    .into_any_element(),
+            ),
+            ChildStatus::Done => self.mark(&key, State::Done),
+            ChildStatus::Failed => self.mark(&key, State::Failed),
+            ChildStatus::Cancelled => self.mark(&key, State::Stopped),
+        };
+        let provider_label = Kind::from_id(&item.provider).label();
+        let meta = match item.model.as_deref().filter(|m| !m.is_empty()) {
+            Some(model) => format!("{provider_label} · {model}"),
+            None => provider_label.to_owned(),
+        };
+        let clock = if item.started_at > 0 {
+            let end = item.finished_at.unwrap_or(now);
+            Some(elapsed(end.saturating_sub(item.started_at)))
+        } else {
+            None
+        };
+        let parent = self.chat.as_ref().map(|(id, _)| *id);
+        let child_session = match &item.source {
+            ChildSource::Delegated { session_id, .. } => *session_id,
+            _ => None,
+        };
+        let worktree_badge = match &item.source {
+            ChildSource::Delegated {
+                worktree_branch: Some(_),
+                changed_files,
+                ..
+            } if !changed_files.is_empty() => Some(format!("wt · +{}", changed_files.len())),
+            ChildSource::Delegated {
+                worktree_branch: Some(_),
+                ..
+            } => Some("wt".to_owned()),
+            ChildSource::Delegated {
+                worktree_applied: true,
+                ..
+            } => Some("applied".to_owned()),
+            _ => None,
+        };
+        div()
+            .id(SharedString::from(format!("agents-del-{}", item.id)))
+            .role(Role::Button)
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if item.status == ChildStatus::NeedsInput {
+                crate::theme::warning().opacity(0.4)
+            } else {
+                content(0.06)
+            })
+            .bg(if item.status == ChildStatus::NeedsInput {
+                crate::theme::warning().opacity(0.06)
+            } else {
+                content(0.025)
+            })
+            .hover(|s| s.bg(content(0.06)).border_color(content(0.12)))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if let (Some(parent), Some(child)) = (parent, child_session) {
+                    cx.emit(InspectDelegated { parent, child });
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mark)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(content(0.9))
+                            .child(item.title.clone()),
+                    )
+                    .when_some(worktree_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(content(0.06))
+                                .text_size(px(10.))
+                                .text_color(content(0.55))
+                                .child(badge),
+                        )
+                    })
+                    .when_some(clock, |d, clock| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_features(crate::right_panel::tabular())
+                                .text_color(content(0.45))
+                                .child(clock),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .pl(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .text_color(if item.status == ChildStatus::NeedsInput {
+                        crate::theme::warning()
+                    } else {
+                        content(0.45)
+                    })
+                    .child(div().flex_shrink_0().child(meta))
+                    .when(!item.detail.is_empty(), |d| {
+                        d.child(div().text_color(content(0.25)).child("·"))
+                            .child(div().flex_1().min_w_0().truncate().child(item.detail.clone()))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The Finished section's fold.
+    fn render_body(&self, now: u64, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let runs: Vec<AnyElement> = self
+            .snapshot
+            .runs
+            .iter()
+            .map(|run| self.run_card(run, now, cx))
+            .collect();
+        let (active, finished): (Vec<&Agent>, Vec<&Agent>) =
+            self.snapshot.agents.iter().partition(|a| a.state.active());
+        let (del_active, del_finished): (Vec<&ChildAgentItem>, Vec<&ChildAgentItem>) =
+            self.delegated.iter().partition(|d| d.status.active());
+        let working_count = active.len() + del_active.len();
+        let finished_count = finished.len() + del_finished.len();
+        // Finished subagents fold away while others work, and stay open
+        // when they are all there is.
+        let finished_open = self.open(FINISHED, working_count == 0 && runs.is_empty());
+        let mut body: Vec<AnyElement> = runs;
+        if working_count > 0 {
+            body.push(self.section("Working", working_count, None, cx));
+            body.extend(del_active.iter().map(|d| self.delegated_row(d, now, cx)));
+            body.extend(active.iter().map(|agent| self.agent_row(agent, now, cx)));
+        }
+        if finished_count > 0 {
+            body.push(self.section(
+                "Finished",
+                finished_count,
+                Some((FINISHED, finished_open)),
+                cx,
+            ));
+            if finished_open {
+                body.extend(del_finished.iter().map(|d| self.delegated_row(d, now, cx)));
+                body.extend(finished.iter().map(|agent| self.agent_row(agent, now, cx)));
+            }
+        }
+        body
+    }
+}
+
 /// The Finished section's fold.
 const FINISHED: &str = "section:finished";
 /// The header's dots.
@@ -874,33 +1090,8 @@ const LIVE: &str = "live";
 impl Render for AgentsPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = monocode_core::time::now_ms();
-        let snapshot = self.snapshot.clone();
-        let runs: Vec<AnyElement> = snapshot
-            .runs
-            .iter()
-            .map(|run| self.run_card(run, now, cx))
-            .collect();
-        let (active, finished): (Vec<&Agent>, Vec<&Agent>) =
-            snapshot.agents.iter().partition(|a| a.state.active());
-        // Finished subagents fold away while others work, and stay open
-        // when they are all there is.
-        let finished_open = self.open(FINISHED, active.is_empty() && runs.is_empty());
-        let mut body: Vec<AnyElement> = runs;
-        if !active.is_empty() {
-            body.push(self.section("Working", active.len(), None, cx));
-            body.extend(active.iter().map(|agent| self.agent_row(agent, now, cx)));
-        }
-        if !finished.is_empty() {
-            body.push(self.section(
-                "Finished",
-                finished.len(),
-                Some((FINISHED, finished_open)),
-                cx,
-            ));
-            if finished_open {
-                body.extend(finished.iter().map(|agent| self.agent_row(agent, now, cx)));
-            }
-        }
+        let body = self.render_body(now, cx);
+        let empty = !self.has_agents();
         div()
             .id("agents-panel")
             .debug_selector(|| "agents-panel".into())
@@ -924,13 +1115,13 @@ impl Render for AgentsPane {
                     .flex_col()
                     .gap_1()
                     .children(body)
-                    .when(snapshot.is_empty(), |d| {
+                    .when(empty, |d| {
                         d.child(
                             div()
                                 .p_3()
                                 .text_size(px(12.))
                                 .text_color(content(0.45))
-                                .child("Subagents and workflows that Claude starts in this chat show up here as they work."),
+                                .child("Subagents and workflows started in this chat show up here as they work."),
                         )
                     }),
             )

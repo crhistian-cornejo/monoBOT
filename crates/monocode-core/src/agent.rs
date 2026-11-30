@@ -151,6 +151,15 @@ pub struct Settings {
     /// The `/goal` this conversation works toward, if any.
     pub goal: Option<crate::goal::Goal>,
     pub orchestrator: bool,
+    /// The user lets this coding chat delegate simple subagents via MCP
+    /// (`monocode_delegate`: orchestrator_capabilities, delegate_task,
+    /// task_status, task_cancel).
+    #[serde(skip)]
+    pub delegate_offer: bool,
+    /// Set on child sessions launched via `delegate_task`, pointing to their
+    /// parent session. Delegated children do not spawn further subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<i64>,
     /// The user lets this coding chat turn itself into a swarm coordinator
     /// (Settings › Chat); its rule is introduced once per conversation.
     #[serde(skip)]
@@ -173,13 +182,14 @@ pub struct Settings {
 
 impl Settings {
     /// Whether the agent calls back into the app (`monocode-gpui control …`
-    /// over the local bridge): the operator, a coordinator, the Chief and
-    /// swarm offers, and any chat handed the app's capability. A sandbox
+    /// over the local bridge): the operator, a coordinator, the Chief,
+    /// delegation and swarm offers, and any chat handed the app's capability. A sandbox
     /// that blocks the network must still let these reach 127.0.0.1.
     pub fn reaches_app(&self) -> bool {
         self.operator
             || self.operator_enabled
             || self.orchestrator
+            || self.delegate_offer
             || self.chief_offer
             || self.swarm_offer
             || self

@@ -31,8 +31,8 @@ use geometry::Zoom;
 use gpui::{
     AnyElement, App, BorderStyle, Context, Corners, Entity, EventEmitter, FocusHandle, Focusable,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
-    RenderImage, Role, SharedString, Stateful, Subscription, Task, Window, actions, canvas, div,
-    img, prelude::*, px,
+    RenderImage, Role, ScrollWheelEvent, SharedString, Stateful, Subscription, Task, Window,
+    actions, canvas, div, img, prelude::*, px,
 };
 use monocode_core::simulator::{
     self, Device,
@@ -130,6 +130,7 @@ enum Source {
 pub(crate) enum Input {
     Tap { x: f32, y: f32 },
     Swipe { from: (f32, f32), to: (f32, f32) },
+    Scroll { at: (f32, f32), dx: f32, dy: f32 },
     Text(String),
     Key(&'static str),
     Home,
@@ -142,8 +143,24 @@ impl Input {
             Self::Tap { x, y } => ("tap", json!({"x": x, "y": y, "fast": true})),
             Self::Swipe { from, to } => (
                 "swipe",
-                json!({"from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1}),
+                json!({"from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1, "fast": true}),
             ),
+            Self::Scroll { at, dx, dy } => {
+                // Clamp each coalesced scroll impulse to a natural drag distance.
+                let tx = (at.0 + dx.clamp(-240., 240.)).max(4.);
+                let ty = (at.1 + dy.clamp(-320., 320.)).max(4.);
+                (
+                    "swipe",
+                    json!({
+                        "from_x": at.0,
+                        "from_y": at.1,
+                        "to_x": tx,
+                        "to_y": ty,
+                        "speed": "fast",
+                        "fast": true
+                    }),
+                )
+            }
             Self::Text(text) => ("type_text", json!({"text": text})),
             Self::Key(key) => ("press_key", json!({"key": key})),
             Self::Home => ("press_button", json!({"button": "home"})),
@@ -328,14 +345,41 @@ impl SimulatorPane {
 
     fn build(cx: &mut Context<Self>) -> Self {
         let (inputs, queue) = async_channel::unbounded::<(String, Input)>();
-        // One worker sends the user's input in order; typing that piles up
-        // while a tap runs goes as one piece of text.
+        // One worker sends the user's input in order; typing or scroll wheel
+        // impulses that pile up while a gesture runs coalesce cleanly.
         let worker = cx.spawn(async move |this, cx| {
-            while let Ok((udid, mut input)) = queue.recv().await {
-                if let Input::Text(text) = &mut input {
-                    while let Ok((_, Input::Text(more))) = queue.try_recv() {
-                        text.push_str(&more);
+            let mut next_pending: Option<(String, Input)> = None;
+            loop {
+                let (udid, mut input) = match next_pending.take() {
+                    Some(item) => item,
+                    None => match queue.recv().await {
+                        Ok(item) => item,
+                        Err(_) => break,
+                    },
+                };
+                match &mut input {
+                    Input::Text(text) => {
+                        while let Ok(more) = queue.try_recv() {
+                            if let (_, Input::Text(extra)) = more {
+                                text.push_str(&extra);
+                            } else {
+                                next_pending = Some(more);
+                                break;
+                            }
+                        }
                     }
+                    Input::Scroll { dx, dy, .. } => {
+                        while let Ok(more) = queue.try_recv() {
+                            if let (_, Input::Scroll { dx: mdx, dy: mdy, .. }) = more {
+                                *dx += mdx;
+                                *dy += mdy;
+                            } else {
+                                next_pending = Some(more);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 let (action, body) = input.request();
                 // Straight to the device's runner: the pane knows the device
@@ -556,6 +600,15 @@ impl SimulatorPane {
                             if alive.is_err() {
                                 return;
                             }
+                            // Pre-warm the XCUITest runner in the background so
+                            // the user's first tap/swipe lands without waiting
+                            // for xcodebuild test-without-building.
+                            let warm_udid = udid.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = controls::warm(&warm_udid);
+                                })
+                                .detach();
                             // Live until the device shuts down. Its state is
                             // CoreSimulator's in-process copy: reading it
                             // costs microseconds, where `simctl list` cost
@@ -917,6 +970,28 @@ impl SimulatorPane {
         } else if let Some(to) = self.device_point(event.position) {
             self.send(Input::Swipe { from, to });
         }
+    }
+
+    fn scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drawer == Drawer::Inspector {
+            return;
+        }
+        let Some(at) = self.device_point(event.position) else {
+            return;
+        };
+        let delta = event.delta.pixel_delta(px(24.));
+        let (dx, dy) = (f32::from(delta.x) * 2.2, f32::from(delta.y) * 2.2);
+        if dx.abs() < 4. && dy.abs() < 4. {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.send(Input::Scroll { at, dx, dy });
+        cx.stop_propagation();
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1437,7 +1512,8 @@ impl SimulatorPane {
                     .children(native_slot)
                     .when(self.drawer == Drawer::Inspector, |d| d.cursor_crosshair())
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up)),
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_scroll_wheel(cx.listener(Self::scroll_wheel)),
             )
             .into_any_element()
     }

@@ -57,9 +57,19 @@ thread_local! {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, PartialEq)]
+struct AppliedLayout {
+    portrait_w: f64,
+    portrait_h: f64,
+    center_x: f64,
+    center_y: f64,
+    turns: f64,
+}
+
 struct Hosted {
     clip: Retained<ScreenClip>,
     layer: Retained<AnyObject>,
+    layout: Option<AppliedLayout>,
 }
 
 /// What the canvas needs to place the screen.
@@ -243,10 +253,14 @@ fn place(
             clip.setWantsLayer(true);
             set_contents(&layer, surface);
             LAYERS.with(|layers| layers.borrow_mut().insert(id, layer.clone()));
-            *host = Some(Hosted { clip, layer });
+            *host = Some(Hosted {
+                clip,
+                layer,
+                layout: None,
+            });
         }
     }
-    let Some(host) = host.as_ref() else { return };
+    let Some(host) = host.as_mut() else { return };
     if unsafe { host.clip.superview() }
         .as_deref()
         .is_none_or(|view| !std::ptr::eq(view, parent))
@@ -270,6 +284,17 @@ fn place(
     let center_x = f64::from(screen.left() - visible.left()) + drawn_w / 2.;
     let center_y = f64::from(visible.bottom() - screen.bottom()) + drawn_h / 2.;
     let turns = f64::from(placement.orientation.quarter_turns());
+    let next_layout = AppliedLayout {
+        portrait_w,
+        portrait_h,
+        center_x,
+        center_y,
+        turns,
+    };
+    if host.layout == Some(next_layout) {
+        return;
+    }
+    host.layout = Some(next_layout);
     let layer = &host.layer;
     quietly(|| unsafe {
         let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(portrait_w, portrait_h));

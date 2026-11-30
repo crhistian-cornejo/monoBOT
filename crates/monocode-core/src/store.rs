@@ -519,6 +519,72 @@ impl Store {
         let value = serde_json::to_string(reports).map_err(|e| e.to_string())?;
         self.save_setting(&format!("chief-report:{chat}"), &value)
     }
+    /// Delegated subagent completion reports waiting for their parent chat.
+    pub fn delegation_reports(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, Vec<String>>, String> {
+        Ok(self
+            .settings_with_prefix("delegation-report:")?
+            .into_iter()
+            .filter_map(|(chat, value)| {
+                let reports: Vec<String> = serde_json::from_str(&value).ok()?;
+                (!reports.is_empty()).then_some((chat, reports))
+            })
+            .collect())
+    }
+    pub fn save_delegation_reports(&self, chat: i64, reports: &[String]) -> Result<(), String> {
+        let value = serde_json::to_string(reports).map_err(|e| e.to_string())?;
+        self.save_setting(&format!("delegation-report:{chat}"), &value)
+    }
+    /// Persisted delegated coding subagents per parent chat so the Subagent Bar
+    /// and child-session guards survive restarts.
+    pub fn delegations(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, Vec<crate::orchestration::delegate::Delegation>>, String>
+    {
+        Ok(self
+            .settings_with_prefix("delegations:")?
+            .into_iter()
+            .filter_map(|(parent, value)| {
+                let list: Vec<crate::orchestration::delegate::Delegation> =
+                    serde_json::from_str(&value).ok()?;
+                (!list.is_empty()).then_some((parent, list))
+            })
+            .collect())
+    }
+    pub fn save_delegations(
+        &self,
+        parent: i64,
+        delegations: &[crate::orchestration::delegate::Delegation],
+    ) -> Result<(), String> {
+        // Keep the latest 32 entries per parent so SQLite stays compact.
+        const MAX_PERSISTED: usize = 32;
+        let slice = if delegations.len() > MAX_PERSISTED {
+            &delegations[delegations.len() - MAX_PERSISTED..]
+        } else {
+            delegations
+        };
+        let value = serde_json::to_string(slice).map_err(|e| e.to_string())?;
+        self.save_setting(&format!("delegations:{parent}"), &value)
+    }
+    /// Persist whether a session (such as an ephemeral delegated subagent) is
+    /// hidden from the main project sidebar.
+    pub fn set_sidebar_hidden(&self, id: i64, hidden: bool) -> Result<(), String> {
+        if self.shared.is_some() {
+            return self.shared_patch(id, &[("sidebar_hidden", serde_json::json!(hidden))]);
+        }
+        self.save_setting(
+            &format!("sidebar-hidden:{id}"),
+            if hidden { "1" } else { "0" },
+        )
+    }
+    pub(crate) fn native_sidebar_hidden(&self) -> Result<std::collections::HashSet<i64>, String> {
+        Ok(self
+            .settings_with_prefix("sidebar-hidden:")?
+            .into_iter()
+            .filter_map(|(id, value)| (value.trim() == "1").then_some(id))
+            .collect())
+    }
     pub fn save_orchestration_run(
         &self,
         run: &crate::orchestration::control::Run,

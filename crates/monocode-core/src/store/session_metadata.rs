@@ -15,6 +15,10 @@ pub struct SessionSidebarMetadata {
     pub orchestration_runs: HashMap<i64, orchestration::control::Run>,
     /// Chief's summaries waiting for the chat that asked, by that chat.
     pub chief_reports: HashMap<i64, Vec<String>>,
+    /// Delegated subagent completion reports waiting for their parent chat.
+    pub delegation_reports: HashMap<i64, Vec<String>>,
+    /// Persisted delegated coding subagents per parent chat.
+    pub delegations: HashMap<i64, Vec<orchestration::delegate::Delegation>>,
     pub groups: HashMap<String, session_groups::Groups>,
     pub reminders: Vec<super::Reminder>,
 }
@@ -101,11 +105,13 @@ impl Store {
             sidebar_hidden: if self.shared.is_some() {
                 self.shared_sidebar_hidden().unwrap_or_default()
             } else {
-                HashSet::new()
+                self.native_sidebar_hidden().unwrap_or_default()
             },
             started_by: self.started_links().unwrap_or_default(),
             orchestrations: self.orchestration_summaries().unwrap_or_default(),
             chief_reports: self.chief_reports().unwrap_or_default(),
+            delegation_reports: self.delegation_reports().unwrap_or_default(),
+            delegations: self.delegations().unwrap_or_default(),
             orchestration_runs: self
                 .orchestration_runs()
                 .unwrap_or_default()

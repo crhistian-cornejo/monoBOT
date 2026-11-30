@@ -839,6 +839,7 @@ impl Shell {
         // it no longer holds the checkout or the requester's Crew tab. Its
         // records went with the chat; nothing saves them again.
         self.forget_run(id, cx);
+        self.forget_delegations_for_session(id, cx);
         self.sessions.remove(&id);
         self.session_summaries.remove(&id);
         self.draft_sessions.remove(&id);

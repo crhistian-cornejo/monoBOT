@@ -25,6 +25,7 @@ mod remote;
 pub(crate) mod remote_plans;
 mod response_menu;
 mod send_later;
+pub(crate) mod subagent_bar;
 #[cfg(test)]
 mod submission_tests;
 mod title;
@@ -206,6 +207,12 @@ pub(crate) struct Conversation {
     orchestration_swarm: bool,
     /// The orchestration lead managing this worker.
     managed_by: Option<i64>,
+    /// Delegated coding subagents (`delegate_task`) shown in the inline Subagent Bar.
+    pub(crate) delegated_agents: Vec<monocode_core::orchestration::delegate::ChildAgentItem>,
+    /// Whether finished subagent pills are expanded in the Subagent Bar.
+    subagents_show_finished: bool,
+    /// Metadata for the lightweight banner shown on a delegated child session.
+    delegated_child_banner: Option<subagent_bar::DelegatedChildBanner>,
     status: String,
     loaded: bool,
     /// The project brings Claude Code configuration not trusted yet.
@@ -679,6 +686,9 @@ impl Conversation {
             orchestration_paused: false,
             orchestration_swarm: false,
             managed_by: None,
+            delegated_agents: Vec::new(),
+            subagents_show_finished: false,
+            delegated_child_banner: None,
             status: "Loading conversation…".into(),
             loaded: false,
             project_untrusted: false,
@@ -1218,9 +1228,11 @@ impl Conversation {
         let coding = !self.is_remote()
             && self.settings.mono.is_none()
             && self.managed_by.is_none()
+            && self.settings.delegated_by.is_none()
             && self.orchestration_progress.is_none()
             && !self.app_environment.is_empty();
         let preferences = cx.try_global::<crate::settings::Preferences>();
+        settings.delegate_offer = coding && preferences.is_some_and(|p| p.delegate_offer);
         settings.swarm_offer = coding && preferences.is_some_and(|p| p.swarm_offer);
         // Any provider can hand work to Chief and the user's monos: the
         // offer is a prompt and the control CLI, not a Claude feature.
@@ -2995,6 +3007,8 @@ impl Conversation {
             .children(menu)
             .children(self.send_later_form(cx))
             .children(self.model_list_popover(cx))
+            .children(self.delegated_child_banner(cx))
+            .children(self.subagent_bar(cx))
             .children(self.orchestration_card(cx))
             .children(if self.is_remote() { None } else { self.usage_notice(false, cx) })
             .children(self.reset_offer_notice(cx))

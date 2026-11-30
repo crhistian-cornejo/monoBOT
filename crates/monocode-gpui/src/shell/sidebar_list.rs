@@ -272,7 +272,7 @@ impl Shell {
         let session = self.session_metadata(id, cx);
         Section::of(
             session.busy || self.busy_sessions.contains(&id),
-            session.needs_approval(),
+            session.needs_approval() || self.has_delegated_child_needing_input(id),
             self.unseen_finished.contains(&id),
         )
     }

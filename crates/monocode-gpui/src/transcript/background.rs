@@ -21,12 +21,88 @@ pub(super) struct Background {
     pub collapsed: bool,
     /// Commands showing their output.
     pub open: HashSet<String>,
+    /// Cached native subagents extracted from `self.rows`, rebuilt only when
+    /// `rows` or `streaming` changes so GPUI render frames do O(1) work.
+    pub native_subagents:
+        std::cell::RefCell<Option<Vec<monocode_core::orchestration::delegate::ChildAgentItem>>>,
 }
 
 impl TranscriptView {
     #[cfg(test)]
     pub(crate) fn background_count(&self) -> usize {
         self.background.tasks.len()
+    }
+
+    pub(super) fn invalidate_native_subagents(&self) {
+        *self.background.native_subagents.borrow_mut() = None;
+    }
+
+    /// Harness-native subagents rendered in this conversation's transcript
+    /// (Claude `Agent`/`Task`, Codex `collabAgentToolCall`, etc.), mapped into
+    /// the unified Subagent Bar model and cached across render frames.
+    pub(crate) fn native_subagents(
+        &self,
+    ) -> std::cell::Ref<'_, [monocode_core::orchestration::delegate::ChildAgentItem]> {
+        use monocode_core::{
+            orchestration::delegate::{ChildAgentItem, ChildSource, ChildStatus},
+            tool::{ToolState, tasks::Panel},
+        };
+        if self.background.native_subagents.borrow().is_none() {
+            let mut items = Vec::new();
+            for row in &self.rows {
+                let Body::Tool { call, .. } = &row.body else {
+                    continue;
+                };
+                let Some(Panel::Agent(run)) = call.panel() else {
+                    continue;
+                };
+                let status = match call.state {
+                    ToolState::Running if self.streaming => ChildStatus::Working,
+                    ToolState::Running | ToolState::Cancelled => ChildStatus::Cancelled,
+                    ToolState::Completed => ChildStatus::Done,
+                    ToolState::Failed => ChildStatus::Failed,
+                };
+                let detail = run
+                    .steps
+                    .last()
+                    .map(|step| step.text.clone())
+                    .unwrap_or_default();
+                items.push(ChildAgentItem {
+                    id: call.id.clone(),
+                    source: ChildSource::Native {
+                        tool_id: call.id.clone(),
+                    },
+                    title: run.display_name(),
+                    role: run.agent_type.clone(),
+                    provider: self.provider.clone(),
+                    model: run.model.clone(),
+                    status,
+                    detail,
+                    started_at: 0,
+                    finished_at: None,
+                });
+            }
+            *self.background.native_subagents.borrow_mut() = Some(items);
+        }
+        std::cell::Ref::map(self.background.native_subagents.borrow(), |opt| {
+            opt.as_deref().unwrap_or(&[])
+        })
+    }
+
+    /// Scroll the transcript directly to a native subagent card clicked in the
+    /// unified Subagent Bar.
+    pub(crate) fn reveal_native_subagent(&mut self, tool_id: &str, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .rows
+            .iter()
+            .position(|row| matches!(&row.body, Body::Tool { call, .. } if call.id == tool_id))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
     }
     pub(crate) fn set_background(&mut self, tasks: Vec<BackgroundTask>, cx: &mut Context<Self>) {
         if self.background.tasks == tasks {

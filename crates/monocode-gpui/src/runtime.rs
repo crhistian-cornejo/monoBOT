@@ -697,6 +697,45 @@ fn run_turn_using(
             }
             introductions.push((introduction, due));
         }
+        // Ordinary local coding chats get the 4-tool `monocode_delegate` MCP
+        // server (Claude, Codex, ACP) or CLI fallback, plus concise standing
+        // rules (Claude/Codex inject them into the system prompt; other
+        // providers receive them once via `Introduction`).
+        if !raw_native_command
+            && !settings.text_only
+            && settings.delegate_offer
+            && !settings.orchestrator
+            && settings.delegated_by.is_none()
+        {
+            let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_str = executable.to_string_lossy().into_owned();
+            settings.environment.insert(
+                monocode_core::orchestration::delegate::EXECUTABLE_VAR.into(),
+                exe_str.clone(),
+            );
+            if !matches!(kind, Kind::Claude | Kind::Codex) {
+                let has_mcp = !matches!(kind, Kind::OpenCode | Kind::Pi);
+                let rules = monocode_core::orchestration::delegate::instructions(
+                    has_mcp,
+                    (!has_mcp).then_some(exe_str.as_str()),
+                    false,
+                );
+                let introduction = monocode_core::introduction::Introduction::new(
+                    format!(
+                        "delegate-offer:{}:{}:{}",
+                        summary.id,
+                        kind.id(),
+                        settings.account.id
+                    ),
+                    serde_json::json!({"rules": monocode_core::mono::files::content_hash(&rules)}),
+                );
+                let due = introduction.due(&*locked(&store)?, provider_id.as_deref())?;
+                if due {
+                    prompt = format!("{rules}\n\n{prompt}");
+                }
+                introductions.push((introduction, due));
+            }
+        }
         // A coding chat the user lets start swarms learns how, once per
         // provider conversation.
         if !raw_native_command && settings.swarm_offer && !settings.orchestrator {

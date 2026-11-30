@@ -4,6 +4,7 @@
 //! when they have no explicit dependency.
 pub mod board;
 pub mod control;
+pub mod delegate;
 pub mod isolation;
 use serde::{Deserialize, Serialize};
 use std::{

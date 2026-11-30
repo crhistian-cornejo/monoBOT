@@ -129,6 +129,42 @@ pub(super) fn present(call: &ToolCall, fallback_cwd: Option<&str>) -> ToolPresen
             steps: Vec::new(),
         };
     }
+    if let Some(step) = delegate_tool(&call.name) {
+        let running = call.state == ToolState::Running;
+        let input = serde_json::from_str::<Value>(&call.input).unwrap_or(Value::Null);
+        let (action, target) = match step {
+            DelegateStep::Capabilities => (
+                if running { "Checking" } else { "Checked" },
+                "subagent capabilities".into(),
+            ),
+            DelegateStep::Delegate => (
+                if running { "Delegating" } else { "Delegated" },
+                string(&input, &["title"])
+                    .or_else(|| {
+                        string(&input, &["task"])
+                            .map(|t| t.lines().next().unwrap_or("").chars().take(64).collect())
+                    })
+                    .unwrap_or_else(|| "a subagent".into()),
+            ),
+            DelegateStep::Status => (
+                if running { "Checking" } else { "Checked" },
+                string(&input, &["taskId"]).unwrap_or_else(|| "subagents".into()),
+            ),
+            DelegateStep::Cancel => (
+                if running { "Cancelling" } else { "Cancelled" },
+                string(&input, &["taskId"]).unwrap_or_else(|| "a subagent".into()),
+            ),
+        };
+        return ToolPresentation {
+            action: action.into(),
+            target,
+            file_path: None,
+            start_line: None,
+            command: None,
+            description: None,
+            steps: Vec::new(),
+        };
+    }
     if app_tool(&call.name) {
         let input = serde_json::from_str::<Value>(&call.input).unwrap_or(Value::Null);
         let (action, target) = app_activity(
@@ -362,6 +398,36 @@ pub fn visual_tool(name: &str) -> Option<VisualStep> {
         "visual_docs" => Some(VisualStep::Docs),
         "visual_check" => Some(VisualStep::Check),
         "visual_show" => Some(VisualStep::Show),
+        _ => None,
+    }
+}
+
+/// A step of monoBOT's built-in coding subagent delegation MCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegateStep {
+    Capabilities,
+    Delegate,
+    Status,
+    Cancel,
+}
+
+/// Recognizes monoBOT's delegation tools however a provider names an MCP tool:
+/// `mcp__monocode_delegate__delegate_task`, `monocode_delegate:delegate_task`,
+/// or `monocode_delegate.delegate_task`.
+pub fn delegate_tool(name: &str) -> Option<DelegateStep> {
+    let (server, tool) = name
+        .rsplit_once("__")
+        .or_else(|| name.rsplit_once(':'))
+        .or_else(|| name.rsplit_once('.'))
+        .unwrap_or(("", name));
+    if !server.is_empty() && !server.contains("monocode_delegate") {
+        return None;
+    }
+    match tool {
+        "orchestrator_capabilities" => Some(DelegateStep::Capabilities),
+        "delegate_task" => Some(DelegateStep::Delegate),
+        "task_status" => Some(DelegateStep::Status),
+        "task_cancel" => Some(DelegateStep::Cancel),
         _ => None,
     }
 }
@@ -1108,6 +1174,37 @@ mod visual_tests {
         assert_eq!(
             (shown.action.as_str(), shown.target.as_str()),
             ("Drew", "Stars per week")
+        );
+    }
+
+    #[test]
+    fn delegate_tools_present_cleanly_under_every_provider_name() {
+        for (name, expected) in [
+            ("orchestrator_capabilities", DelegateStep::Capabilities),
+            ("mcp__monocode_delegate__delegate_task", DelegateStep::Delegate),
+            ("monocode_delegate:task_status", DelegateStep::Status),
+            ("monocode_delegate.task_cancel", DelegateStep::Cancel),
+        ] {
+            assert_eq!(delegate_tool(name), Some(expected), "{name}");
+        }
+        assert_eq!(delegate_tool("other_server:delegate_task"), None);
+
+        let mut call = ToolCall::new("d1", "mcp__monocode_delegate__delegate_task");
+        call.input = r#"{"title":"Audit parser","task":"Check parser.rs"}"#.into();
+        call.state = ToolState::Running;
+        let shown = call.presentation();
+        assert_eq!(
+            (shown.action.as_str(), shown.target.as_str()),
+            ("Delegating", "Audit parser")
+        );
+
+        let mut list = ToolCall::new("d2", "monocode_delegate:task_status");
+        list.input = "{}".into();
+        list.state = ToolState::Completed;
+        let shown = list.presentation();
+        assert_eq!(
+            (shown.action.as_str(), shown.target.as_str()),
+            ("Checked", "subagents")
         );
     }
 }

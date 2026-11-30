@@ -81,11 +81,14 @@ pub(crate) struct Preferences {
     /// A finished reply folds its work under "worked for"; off keeps the
     /// text and tool groups inline.
     pub fold_finished_work: bool,
+    /// A coding chat gets the built-in 4-tool `monocode_delegate` MCP server
+    /// for simple cross-provider or worktree subagents (T3-Code style).
+    pub delegate_offer: bool,
     /// A coding chat may turn itself into a swarm coordinator for a large
     /// task (`control swarm`), as /swarm does.
     pub swarm_offer: bool,
-    /// A Claude coding chat may hand a large parallel task to Chief, who
-    /// coordinates the user's persistent code monos (`control chief`).
+    /// A coding chat may hand a large parallel task to Chief, who coordinates
+    /// the user's persistent code monos (`control chief`).
     pub chief_offer: bool,
     pub follow_up: String,
     pub model_controls: String,
@@ -222,8 +225,9 @@ impl Default for Preferences {
             calm_work: true,
             tool_visibility: "all".into(),
             fold_finished_work: true,
+            delegate_offer: true,
             swarm_offer: false,
-            chief_offer: true,
+            chief_offer: false,
             follow_up: "steer".into(),
             model_controls: "menu".into(),
             autocorrect: false,

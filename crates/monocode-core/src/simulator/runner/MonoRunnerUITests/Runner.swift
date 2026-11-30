@@ -18,7 +18,7 @@ final class RunnerUITests: XCTestCase {
         }
         server.start()
         while !actions.stopped && Date().timeIntervalSince(server.lastRequest) < idle {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
         }
         server.stop()
     }
@@ -97,6 +97,19 @@ final class Actions {
             }
             return [:]
         case "swipe":
+            if body["fast"] as? Bool == true,
+               let fx = number(body["from_x"]), let fy = number(body["from_y"]),
+               let tx = number(body["to_x"]), let ty = number(body["to_y"]) {
+                let duration: Double
+                switch body["speed"] as? String {
+                case "slow": duration = 0.28
+                case "fast": duration = 0.09
+                default: duration = 0.14
+                }
+                if FastTouch.swipe(from: CGPoint(x: fx, y: fy), to: CGPoint(x: tx, y: ty), duration: duration) {
+                    return ["fast": true]
+                }
+            }
             let from = try point(body, "from_x", "from_y")
             let to = try point(body, "to_x", "to_y")
             let velocity: XCUIGestureVelocity
@@ -216,20 +229,56 @@ func rect(_ frame: CGRect) -> [String: Int] {
      "width": Int(frame.width.rounded()), "height": Int(frame.height.rounded())]
 }
 
-/// A tap synthesized the way XCUITest does it underneath, with XCTest's
-/// event records (`XCPointerEventPath`, `XCSynthesizedEventRecord` and the
-/// device's event synthesizer, as WebDriverAgent uses them), but without
-/// resolving SpringBoard's frame first or waiting for the app to go idle.
-/// These classes are not public: every one is looked up at run time, and a
-/// tap that cannot be made this way answers false, so the caller falls back
-/// to XCUICoordinate.
+/// Taps and swipes synthesized the way XCUITest does it underneath, with
+/// XCTest's event records (`XCPointerEventPath`, `XCSynthesizedEventRecord` and
+/// the device's event synthesizer), without resolving SpringBoard's frame first
+/// or waiting for the app to go idle (~0.4–1.5 s saved per gesture). Selectors
+/// are resolved once and cached; any failure falls back to XCUICoordinate.
 enum FastTouch {
     private typealias Alloc = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
     private typealias InitTouch = @convention(c) (UnsafeMutableRawPointer, Selector, CGPoint, Double) -> UnsafeMutableRawPointer?
+    private typealias MoveTo = @convention(c) (UnsafeMutableRawPointer, Selector, CGPoint, Double) -> Void
     private typealias Lift = @convention(c) (UnsafeMutableRawPointer, Selector, Double) -> Void
     private typealias InitRecord = @convention(c) (UnsafeMutableRawPointer, Selector, UnsafeMutableRawPointer, Int) -> UnsafeMutableRawPointer?
     private typealias AddPath = @convention(c) (UnsafeMutableRawPointer, Selector, UnsafeMutableRawPointer) -> Void
     private typealias Synthesize = @convention(c) (UnsafeMutableRawPointer, Selector, UnsafeMutableRawPointer, @convention(block) (Bool, NSError?) -> Void) -> Void
+
+    private struct API {
+        let pathClass: AnyClass
+        let recordClass: AnyClass
+        let alloc: (Alloc, Selector)
+        let initTouch: (InitTouch, Selector)
+        let moveTo: (MoveTo, Selector)?
+        let lift: (Lift, Selector)
+        let initRecord: (InitRecord, Selector)
+        let addPath: (AddPath, Selector)
+        let synthSel: Selector
+
+        static func load() -> API? {
+            guard let pathClass = NSClassFromString("XCPointerEventPath"),
+                  let recordClass = NSClassFromString("XCSynthesizedEventRecord"),
+                  let alloc = imp(pathClass, "alloc", Alloc.self, meta: true),
+                  let initTouch = imp(pathClass, "initForTouchAtPoint:offset:", InitTouch.self),
+                  let lift = imp(pathClass, "liftUpAtOffset:", Lift.self),
+                  let initRecord = imp(recordClass, "initWithName:interfaceOrientation:", InitRecord.self),
+                  let addPath = imp(recordClass, "addPointerEventPath:", AddPath.self)
+            else { return nil }
+            let moveTo = imp(pathClass, "moveToPoint:atOffset:", MoveTo.self)
+            return API(
+                pathClass: pathClass,
+                recordClass: recordClass,
+                alloc: alloc,
+                initTouch: initTouch,
+                moveTo: moveTo,
+                lift: lift,
+                initRecord: initRecord,
+                addPath: addPath,
+                synthSel: NSSelectorFromString("eventSynthesizer")
+            )
+        }
+    }
+
+    private static let cachedAPI: API? = API.load()
 
     private static func imp<T>(_ object: AnyClass, _ name: String, _: T.Type, meta: Bool = false) -> (T, Selector)? {
         let selector = NSSelectorFromString(name)
@@ -240,32 +289,16 @@ enum FastTouch {
         return (unsafeBitCast(imp, to: T.self), selector)
     }
 
-    /// A down and up at `point`, in portrait screen points.
-    static func tap(at point: CGPoint) -> Bool {
-        guard let pathClass = NSClassFromString("XCPointerEventPath"),
-              let recordClass = NSClassFromString("XCSynthesizedEventRecord"),
-              let alloc = imp(pathClass, "alloc", Alloc.self, meta: true),
-              let initTouch = imp(pathClass, "initForTouchAtPoint:offset:", InitTouch.self),
-              let lift = imp(pathClass, "liftUpAtOffset:", Lift.self),
-              let initRecord = imp(recordClass, "initWithName:interfaceOrientation:", InitRecord.self),
-              let addPath = imp(recordClass, "addPointerEventPath:", AddPath.self),
-              let synthesizer = XCUIDevice.shared.perform(NSSelectorFromString("eventSynthesizer"))?
-                  .takeUnretainedValue(),
+    private static func dispatch(_ api: API, path: UnsafeMutableRawPointer, pathObject: AnyObject, label: String) -> Bool {
+        guard let synthesizer = XCUIDevice.shared.perform(api.synthSel)?.takeUnretainedValue(),
               let synthesize = imp(type(of: synthesizer), "synthesizeEvent:completion:", Synthesize.self),
-              let pathMemory = alloc.0(pathClass, alloc.1),
-              let path = initTouch.0(pathMemory, initTouch.1, point, 0),
-              let recordMemory = alloc.0(recordClass, alloc.1)
+              let recordMemory = api.alloc.0(api.recordClass, api.alloc.1)
         else { return false }
-        // alloc and init answer owned objects: these take them over.
-        let pathObject = Unmanaged<AnyObject>.fromOpaque(path).takeRetainedValue()
-        lift.0(path, lift.1, 0.05)
-        let name = "monoBOT tap" as NSString
-        // UIInterfaceOrientationPortrait: the points are portrait screen
-        // points, as SpringBoard's coordinates are.
-        guard let record = initRecord.0(recordMemory, initRecord.1, Unmanaged.passUnretained(name).toOpaque(), 1)
+        let name = label as NSString
+        guard let record = api.initRecord.0(recordMemory, api.initRecord.1, Unmanaged.passUnretained(name).toOpaque(), 1)
         else { return false }
         let recordObject = Unmanaged<AnyObject>.fromOpaque(record).takeRetainedValue()
-        addPath.0(record, addPath.1, path)
+        api.addPath.0(record, api.addPath.1, path)
         var finished = false
         var succeeded = false
         let done: @convention(block) (Bool, NSError?) -> Void = { result, _ in
@@ -276,11 +309,34 @@ enum FastTouch {
         synthesize.0(synthesizerPointer, synthesize.1, record, done)
         let deadline = Date(timeIntervalSinceNow: 5)
         while !finished && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.001))
         }
         withExtendedLifetime((pathObject, recordObject, name)) {}
-        // Still unanswered: the touch may have landed, so it is not made
-        // again the slow way.
         return succeeded || !finished
+    }
+
+    /// A down and up at `point`, in portrait screen points.
+    static func tap(at point: CGPoint) -> Bool {
+        guard let api = cachedAPI,
+              let pathMemory = api.alloc.0(api.pathClass, api.alloc.1),
+              let path = api.initTouch.0(pathMemory, api.initTouch.1, point, 0)
+        else { return false }
+        let pathObject = Unmanaged<AnyObject>.fromOpaque(path).takeRetainedValue()
+        api.lift.0(path, api.lift.1, 0.015)
+        return dispatch(api, path: path, pathObject: pathObject, label: "monoBOT tap")
+    }
+
+    /// A fast drag/scroll from `from` to `to` without XCUITest's idle wait.
+    static func swipe(from: CGPoint, to: CGPoint, duration: Double) -> Bool {
+        guard let api = cachedAPI,
+              let moveTo = api.moveTo,
+              let pathMemory = api.alloc.0(api.pathClass, api.alloc.1),
+              let path = api.initTouch.0(pathMemory, api.initTouch.1, from, 0)
+        else { return false }
+        let pathObject = Unmanaged<AnyObject>.fromOpaque(path).takeRetainedValue()
+        let span = max(0.06, min(duration, 0.5))
+        moveTo.0(path, moveTo.1, to, span)
+        api.lift.0(path, api.lift.1, span + 0.01)
+        return dispatch(api, path: path, pathObject: pathObject, label: "monoBOT swipe")
     }
 }

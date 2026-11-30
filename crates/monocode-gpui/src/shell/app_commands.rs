@@ -183,6 +183,11 @@ impl Shell {
         Ok(())
     }
     fn handle_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
+        // Simple coding subagent MCP server (`monocode_delegate`).
+        if call.action.starts_with("delegate.") {
+            self.handle_delegate_call(call, cx);
+            return;
+        }
         // The lead's `control` CLI shares this channel; its run authorizes it.
         if call.action.starts_with("control.") {
             self.handle_control_call(call, cx);
@@ -261,6 +266,7 @@ impl Shell {
         if manage
             && (id == caller
                 || self.orchestration_worker(id)
+                || self.is_delegated_child(id)
                 || self
                     .monos
                     .as_ref()
@@ -332,7 +338,7 @@ impl Shell {
             "sessions.list" => Ok(
                 json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
                 let metadata=self.session_metadata(*id,cx);
-                if metadata.summary.cwd!=project || self.monos.as_ref().is_some_and(|m|m.read(cx).hidden_session(*id)) || self.orchestration_worker(*id){return None;}
+                if metadata.summary.cwd!=project || self.monos.as_ref().is_some_and(|m|m.read(cx).hidden_session(*id)) || self.orchestration_worker(*id) || self.is_delegated_child(*id){return None;}
                 let live=self.sessions.get(id).map(|v|v.read(cx));
                 Some(json!({"id":id,"sessionId":id,"title":metadata.summary.title,"harness":metadata.summary.provider,"model":live.and_then(|v|v.settings.model.clone()).or_else(||self.session_details.get(id).and_then(|m|m.model.clone())),"busy":metadata.busy,"hasDraft":live.is_some_and(|v|v.has_saved_draft() || !v.input.read(cx).content.is_empty()) || self.draft_sessions.contains(id),"archived":metadata.summary.archived}))
             }).collect::<Vec<_>>()}),

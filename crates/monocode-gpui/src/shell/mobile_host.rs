@@ -420,6 +420,7 @@ impl Shell {
                 if summary.archived
                     || !summary.has_messages
                     || self.orchestration_worker(id)
+                    || self.is_delegated_child(id)
                     || self
                         .monos
                         .as_ref()
