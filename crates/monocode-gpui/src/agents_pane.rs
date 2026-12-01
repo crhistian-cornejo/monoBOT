@@ -9,7 +9,6 @@
 //! to know whether the tab should be there).
 use crate::{
     conversation::Conversation,
-    right_panel::stroke,
     session_mark::{self, SessionMark},
     swarm::live_color,
     theme::*,
@@ -295,30 +294,13 @@ impl AgentsPane {
     /// `Agents`, then how many work and how many finished, the dots turning
     /// while any works.
     fn header(&self) -> AnyElement {
-        let running = self.snapshot.running()
-            + self.delegated.iter().filter(|d| d.status.active()).count();
+        let running =
+            self.snapshot.running() + self.delegated.iter().filter(|d| d.status.active()).count();
         let settled = self.all_agents().filter(|a| !a.state.active()).count()
             + self.delegated.iter().filter(|d| !d.status.active()).count();
-        div()
-            .id("agents-header")
-            .flex_shrink_0()
-            .h(px(PANE_HEADER_HEIGHT))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(stroke())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(content(0.95))
-                    .child("Agents"),
-            )
+        // The same header as the panel's other tools.
+        crate::right_panel::pane_header("agents-header", "Agents")
+            .child(div().flex_1().min_w_0().truncate().child("Agents"))
             .child(
                 div()
                     .id("agents-live")
@@ -1036,8 +1018,13 @@ impl AgentsPane {
                     })
                     .child(div().flex_shrink_0().child(meta))
                     .when(!item.detail.is_empty(), |d| {
-                        d.child(div().text_color(content(0.25)).child("·"))
-                            .child(div().flex_1().min_w_0().truncate().child(item.detail.clone()))
+                        d.child(div().text_color(content(0.25)).child("·")).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(item.detail.clone()),
+                        )
                     }),
             )
             .into_any_element()
@@ -1116,13 +1103,11 @@ impl Render for AgentsPane {
                     .gap_1()
                     .children(body)
                     .when(empty, |d| {
-                        d.child(
-                            div()
-                                .p_3()
-                                .text_size(px(12.))
-                                .text_color(content(0.45))
-                                .child("Subagents and workflows started in this chat show up here as they work."),
-                        )
+                        d.child(crate::right_panel::pane_empty(
+                            "agents-empty",
+                            "bot",
+                            "Subagents and workflows started in this chat show up here as they work.",
+                        ))
                     }),
             )
     }

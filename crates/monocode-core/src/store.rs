@@ -540,8 +540,10 @@ impl Store {
     /// and child-session guards survive restarts.
     pub fn delegations(
         &self,
-    ) -> Result<std::collections::HashMap<i64, Vec<crate::orchestration::delegate::Delegation>>, String>
-    {
+    ) -> Result<
+        std::collections::HashMap<i64, Vec<crate::orchestration::delegate::Delegation>>,
+        String,
+    > {
         Ok(self
             .settings_with_prefix("delegations:")?
             .into_iter()

@@ -2,12 +2,13 @@
 //! the way a Live Activity sits there: one thing at a time, compact, as part
 //! of the icon. A provider's usage is its logo and up to two rows, one per
 //! window ("5h 72%", "wk 40%"); the agents, what plays and the system's load
-//! read the same way. The user picks it from the icon's menu or Settings;
+//! read the same way, and so does the calendar's Now & Next ("Standup ·
+//! 12m left", "Next 14:00 Review"). The user picks it from the icon's menu or Settings;
 //! while it has nothing to say, the icon stands alone.
 use crate::provider::Kind;
 
 /// Every choice, in the order the menu lists them; "" shows nothing.
-pub const CHOICES: [&str; 9] = [
+pub const CHOICES: [&str; 10] = [
     "",
     "usage:claude",
     "usage:codex",
@@ -15,6 +16,7 @@ pub const CHOICES: [&str; 9] = [
     "usage:opencode",
     "usage:kimi",
     "agents",
+    "calendar",
     "music",
     "system",
 ];
@@ -43,6 +45,7 @@ pub fn name(id: &str) -> String {
     match id {
         "" => "Nothing".into(),
         "agents" => "Agents at work".into(),
+        "calendar" => "Now & Next".into(),
         "music" => "Now playing".into(),
         "system" => "Processor and memory".into(),
         _ => match usage_kind(id) {
@@ -151,6 +154,31 @@ pub struct System {
     pub memory: Option<f32>,
 }
 
+/// One event of the calendar, as Now & Next reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Upcoming {
+    pub title: String,
+    /// Milliseconds since the epoch.
+    pub start: i64,
+    pub end: i64,
+    /// Its start on this computer's clock ("14:00").
+    pub clock: String,
+    /// A whole-day event never counts as now or next.
+    pub all_day: bool,
+}
+
+/// The calendar around this moment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Agenda {
+    /// This moment and the end of today on this computer's clock, in milliseconds.
+    pub at: i64,
+    pub day_end: i64,
+    pub events: Vec<Upcoming>,
+}
+
+/// How long something starts within and still reads as urgent.
+const SOON_MS: i64 = 5 * 60_000;
+
 /// Everything an item is made from, at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Now {
@@ -158,6 +186,7 @@ pub struct Now {
     pub music: Option<Music>,
     pub usage: Vec<Usage>,
     pub system: System,
+    pub agenda: Agenda,
     /// Usage says what is left instead of what is used (the footer's
     /// choice).
     pub remaining: bool,
@@ -315,11 +344,83 @@ fn system(now: &Now) -> Option<Item> {
     })
 }
 
+/// "12m", "1h 5m": a time to go, rounded up to the minute.
+fn minutes(ms: i64) -> String {
+    let minutes = (ms.max(0) + 59_999) / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// What is on now (the one that ends soonest) and what comes next today.
+fn calendar(agenda: &Agenda) -> Option<Item> {
+    let at = agenda.at;
+    let timed = || {
+        agenda
+            .events
+            .iter()
+            .filter(|e| !e.all_day && e.end > e.start)
+    };
+    let current = timed()
+        .filter(|e| e.start <= at && at < e.end)
+        .min_by_key(|e| (e.end, e.start));
+    let next = timed()
+        .filter(|e| e.start > at && e.start < agenda.day_end)
+        .min_by_key(|e| (e.start, e.end));
+    if current.is_none() && next.is_none() {
+        return None;
+    }
+    let next_row = |e: &Upcoming| format!("Next {} {}", e.clock, clip(&e.title, ROW_CHARS));
+    let soon = next.is_some_and(|e| e.start - at <= SOON_MS);
+    let mut rows = Vec::new();
+    let mut tooltip = Vec::new();
+    let (mark, fill, figure) = match current {
+        Some(e) => {
+            let left = minutes(e.end - at);
+            rows.push(format!("{} · {left} left", clip(&e.title, ROW_CHARS)));
+            tooltip.push(format!("Now: {} ({left} left)", e.title.trim()));
+            let done = ((at - e.start) as f32 / (e.end - e.start) as f32).clamp(0., 1.);
+            let figure = ((e.end - at + 59_999) / 60_000) as u32;
+            (
+                Mark::Ring(done),
+                Some(done),
+                (figure < 100).then_some(figure),
+            )
+        }
+        None => {
+            let e = next?;
+            let figure = ((e.start - at + 59_999) / 60_000) as u32;
+            (Mark::Ring(0.), None, (figure < 100).then_some(figure))
+        }
+    };
+    if let Some(e) = next {
+        rows.push(next_row(e));
+        tooltip.push(format!(
+            "Next at {}: {} (in {})",
+            e.clock,
+            e.title.trim(),
+            minutes(e.start - at)
+        ));
+    }
+    Some(Item {
+        id: "calendar".into(),
+        mark,
+        rows,
+        fill,
+        figure,
+        tooltip: tooltip.join(" · "),
+        urgent: soon,
+    })
+}
+
 /// What sits beside the icon now, if the choice has something to say.
 pub fn item(choice: &str, now: &Now) -> Option<Item> {
     match normalized(choice) {
         "" => None,
         "agents" => agents(&now.agents),
+        "calendar" => calendar(&now.agenda),
         "music" => music(now),
         "system" => system(now),
         id => usage(id, usage_kind(id)?, now),
@@ -495,5 +596,98 @@ mod tests {
             [("5h".to_string(), 40.), ("wk".to_string(), 80.)]
         );
         assert!(Usage::of(Kind::Codex, &Snapshot::default(), 0).is_none());
+    }
+
+    const MIN: i64 = 60_000;
+
+    fn event(title: &str, start: i64, end: i64, clock: &str) -> Upcoming {
+        Upcoming {
+            title: title.into(),
+            start: start * MIN,
+            end: end * MIN,
+            clock: clock.into(),
+            all_day: false,
+        }
+    }
+
+    fn agenda(at: i64, events: Vec<Upcoming>) -> Now {
+        Now {
+            agenda: Agenda {
+                at: at * MIN,
+                day_end: 24 * 60 * MIN,
+                events,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn now_and_next_says_what_is_on_and_what_follows() {
+        // 9:48; standup 9:30–10:00, review at 14:00.
+        let now = agenda(
+            9 * 60 + 48,
+            vec![
+                event("Review", 14 * 60, 15 * 60, "14:00"),
+                event("Standup", 9 * 60 + 30, 10 * 60, "09:30"),
+            ],
+        );
+        let item = item("calendar", &now).unwrap();
+        assert_eq!(item.rows, ["Standup · 12m left", "Next 14:00 Review"]);
+        assert_eq!(item.figure, Some(12));
+        assert_eq!(item.mark, Mark::Ring(0.6));
+        assert!(!item.urgent);
+        assert_eq!(
+            item.tooltip,
+            "Now: Standup (12m left) · Next at 14:00: Review (in 4h 12m)"
+        );
+        assert_eq!(name("calendar"), "Now & Next");
+        assert_eq!(normalized("calendar"), "calendar");
+    }
+
+    #[test]
+    fn something_starting_within_five_minutes_is_urgent() {
+        let review = || event("Review", 14 * 60, 15 * 60, "14:00");
+        let item = item("calendar", &agenda(13 * 60 + 56, vec![review()])).unwrap();
+        assert_eq!(item.rows, ["Next 14:00 Review"]);
+        assert_eq!(item.figure, Some(4));
+        assert!(item.urgent);
+        assert!(
+            !super::item("calendar", &agenda(13 * 60 + 50, vec![review()]))
+                .unwrap()
+                .urgent
+        );
+        // Exactly at its start it is on, no longer next.
+        let item = super::item("calendar", &agenda(14 * 60, vec![review()])).unwrap();
+        assert_eq!(item.rows, ["Review · 1h left"]);
+        assert!(!item.urgent);
+    }
+
+    #[test]
+    fn whole_days_past_events_and_tomorrow_say_nothing() {
+        assert!(
+            item("calendar", &agenda(600, vec![])).is_none(),
+            "nothing today"
+        );
+        let mut holiday = event("Holiday", 0, 24 * 60, "00:00");
+        holiday.all_day = true;
+        let past = event("Breakfast", 8 * 60, 9 * 60, "08:00");
+        let tomorrow = event("Flight", 24 * 60 + 60, 24 * 60 + 120, "01:00");
+        assert!(item("calendar", &agenda(10 * 60, vec![holiday, past, tomorrow])).is_none());
+        // Of two on at once, the one that ends first; a long title is cut.
+        let now = agenda(
+            10 * 60,
+            vec![
+                event("All morning planning", 9 * 60, 12 * 60, "09:00"),
+                event("Call", 9 * 60 + 50, 10 * 60 + 5, "09:50"),
+            ],
+        );
+        assert_eq!(item("calendar", &now).unwrap().rows, ["Call · 5m left"]);
+        let long = agenda(
+            10 * 60,
+            vec![event("All morning planning", 9 * 60, 12 * 60, "09:00")],
+        );
+        let item = item("calendar", &long).unwrap();
+        assert_eq!(item.rows, ["All morning p… · 2h left"]);
+        assert_eq!(item.figure, None, "too long to fit the tray's ring");
     }
 }

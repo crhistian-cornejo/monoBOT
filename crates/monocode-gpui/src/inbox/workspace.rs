@@ -4,6 +4,7 @@
 //! Everything the user types goes to `monocode_core::inbox::workspace`; credentials are
 //! typed into masked fields, handed to the core once and never read back or shown.
 mod calendar;
+mod time_grid;
 mod view;
 
 use crate::{
@@ -15,11 +16,13 @@ use chrono::{
     DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, SecondsFormat,
     TimeZone, Timelike, Utc,
 };
-use gpui::{App, AppContext, ClipboardItem, Context, Entity, Subscription};
+use gpui::{App, AppContext, ClipboardItem, Context, Entity, ScrollHandle, Subscription, Task};
 use monocode_core::{
     connectors,
-    inbox::workspace::{self as model, CalendarEvent, Config, NewEvent, Route},
-    mono::Roster,
+    inbox::workspace::{
+        self as model, CalendarEvent, CalendarView, Config, NewEvent, PlannedBlock, Route,
+    },
+    mono::{self, Roster},
 };
 use std::{
     path::PathBuf,
@@ -38,8 +41,35 @@ const MAILFLARE: &str = "mailflare";
 /// How much of the calendar the agenda shows at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Span {
+    Day,
     Week,
     Month,
+}
+
+impl Span {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+    fn parse(id: &str) -> Self {
+        match id {
+            "day" => Self::Day,
+            "week" => Self::Week,
+            _ => Self::Month,
+        }
+    }
+}
+
+/// A run of a Captain's habit, as the calendar's habits layer draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HabitMark {
+    /// The Captain's name.
+    pub mono: String,
+    pub name: String,
+    pub at: NaiveDateTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,8 +122,19 @@ pub(crate) struct Workspace {
     deleting: Option<String>,
     form_open: bool,
     form_error: Option<String>,
-    /// Week or month, the day the shown span is around, and the day whose events are listed.
+    /// Day, week or month, the day the shown span is around, and the day whose events are listed.
     span: Span,
+    /// The Captains' habits show as their own layer in the time grid (remembered).
+    show_habits: bool,
+    habits: Vec<HabitMark>,
+    /// Work planned into the shown span (`model::planned_blocks`).
+    planned: Vec<PlannedBlock>,
+    /// The day and week time grid scrolls on its own; it opens near 8:00 once per span.
+    grid_scroll: ScrollHandle,
+    grid_scrolled: std::cell::Cell<Option<(Span, NaiveDate)>>,
+    view_loaded: bool,
+    /// Redraws the now line each minute while a time grid shows.
+    _clock: Option<Task<()>>,
     anchor: NaiveDate,
     selected: NaiveDate,
     /// The calendar the user follows by its private iCal address.
@@ -200,6 +241,13 @@ impl Workspace {
             form_open: false,
             form_error: None,
             span: Span::Month,
+            show_habits: true,
+            habits: Vec::new(),
+            planned: Vec::new(),
+            grid_scroll: ScrollHandle::new(),
+            grid_scrolled: std::cell::Cell::new(None),
+            view_loaded: false,
+            _clock: None,
             anchor: Local::now().date_naive(),
             selected: Local::now().date_naive(),
             feed: model::FeedState::default(),
@@ -232,6 +280,9 @@ impl Workspace {
 
     /// The tab opened: read what is stored, and refresh an agenda that has gone stale.
     pub(crate) fn activate(&mut self, cx: &mut Context<Self>) {
+        if !self.view_loaded {
+            self.load_view(cx);
+        }
         if !self.config_loaded && !self.config_loading {
             self.load_config(cx);
         }
@@ -278,17 +329,34 @@ impl Workspace {
         let days = grid_days(self.span, self.anchor);
         let (from, to) = day_window(days[0], *days.last().unwrap_or(&days[0]));
         let service = self.service.clone();
+        let store = self.store.clone();
+        // Only the day and week time grids draw the habits and planned layers.
+        let layers = self.span != Span::Month;
         // The core asks the remote mail server over the network when it is set up.
-        let task = cx
-            .background_executor()
-            .spawn(async move { service.agenda_for_user(&from, &to) });
+        let task = cx.background_executor().spawn(async move {
+            let range = layers
+                .then(|| instant(&from).ok())
+                .flatten()
+                .zip(instant(&to).ok())
+                .map(|(a, b)| (a.timestamp_millis(), b.timestamp_millis()));
+            let (habits, planned) = match range {
+                Some((a, b)) => (
+                    habit_marks(&store, a, b),
+                    model::planned_blocks(&service.data_dir, a, b),
+                ),
+                None => Default::default(),
+            };
+            (service.agenda_for_user(&from, &to), habits, planned)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, habits, planned) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.ticket != ticket {
                     return;
                 }
                 this.loading = false;
+                this.habits = habits;
+                this.planned = planned;
                 this.refreshed = Some(Instant::now());
                 match result {
                     Ok(events) => {
@@ -383,11 +451,75 @@ impl Workspace {
 
     // Calendar -------------------------------------------------------------------------
 
-    /// Shows the week or month `steps` spans away (0: the one around today).
+    /// Reads how the user last left the calendar.
+    fn load_view(&mut self, cx: &mut Context<Self>) {
+        self.view_loaded = true;
+        let service = self.service.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { service.calendar_view() });
+        cx.spawn(async move |this, cx| {
+            let view = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.show_habits = view.show_habits;
+                let span = Span::parse(&view.span);
+                if span != this.span {
+                    this.span = span;
+                    this.anchor = this.selected;
+                    this.load_agenda(cx);
+                }
+                this.tick(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Remembers the span and the habits layer, off the UI thread.
+    fn save_view(&self, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let view = CalendarView {
+            span: self.span.id().into(),
+            show_habits: self.show_habits,
+        };
+        cx.background_executor()
+            .spawn(async move { service.save_calendar_view(&view) })
+            .detach();
+    }
+
+    pub(super) fn toggle_habits(&mut self, cx: &mut Context<Self>) {
+        self.show_habits = !self.show_habits;
+        self.save_view(cx);
+        cx.notify();
+    }
+
+    /// Redraws once a minute while a time grid (and its now line) is shown.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.span == Span::Month || cfg!(test) {
+            self._clock = None;
+            return;
+        }
+        if self._clock.is_some() {
+            return;
+        }
+        self._clock = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Shows the day, week or month `steps` spans away (0: the one around today).
     pub(super) fn shift(&mut self, steps: i32, cx: &mut Context<Self>) {
         let today = Local::now().date_naive();
         self.anchor = match (steps, self.span) {
             (0, _) => today,
+            (n, Span::Day) => self.anchor + chrono::Duration::days(n as i64),
             (n, Span::Week) => self.anchor + chrono::Duration::weeks(n as i64),
             (n, Span::Month) => shift_months(self.anchor, n),
         };
@@ -404,6 +536,8 @@ impl Workspace {
         if self.span != span {
             self.span = span;
             self.anchor = self.selected;
+            self.save_view(cx);
+            self.tick(cx);
             self.load_agenda(cx);
             cx.notify();
         }
@@ -1078,6 +1212,7 @@ pub(super) fn grid_days(span: Span, anchor: NaiveDate) -> Vec<NaiveDate> {
     let monday =
         |day: NaiveDate| day - chrono::Duration::days(day.weekday().num_days_from_monday() as i64);
     let (first, count) = match span {
+        Span::Day => (anchor, 1),
         Span::Week => (monday(anchor), 7),
         Span::Month => (monday(anchor.with_day(1).unwrap_or(anchor)), 42),
     };
@@ -1089,6 +1224,7 @@ pub(super) fn grid_days(span: Span, anchor: NaiveDate) -> Vec<NaiveDate> {
 /// Whether `day` is in the span shown around `anchor` (for a month: in that month).
 pub(super) fn in_span(span: Span, anchor: NaiveDate, day: NaiveDate) -> bool {
     match span {
+        Span::Day => day == anchor,
         Span::Week => grid_days(span, anchor).contains(&day),
         Span::Month => day.year() == anchor.year() && day.month() == anchor.month(),
     }
@@ -1106,6 +1242,7 @@ pub(super) fn shift_months(day: NaiveDate, months: i32) -> NaiveDate {
 /// «November 2026», or «2 – 8 Nov 2026» for a week.
 pub(super) fn span_title(span: Span, anchor: NaiveDate) -> String {
     match span {
+        Span::Day => anchor.format("%A %-d %B %Y").to_string(),
         Span::Month => anchor.format("%B %Y").to_string(),
         Span::Week => {
             let days = grid_days(span, anchor);
@@ -1148,6 +1285,37 @@ fn day_window(first: NaiveDate, last: NaiveDate) -> (String, String) {
         wire(midnight(first)),
         wire(midnight(last + chrono::Duration::days(1))),
     )
+}
+
+/// The runs of every Captain's habits between `from` and `to` (milliseconds), on this
+/// computer's clock. Reads the roster and the habit files: call it off the UI thread.
+fn habit_marks(store: &Database, from: i64, to: i64) -> Vec<HabitMark> {
+    let Ok(db) = locked(store) else {
+        return Vec::new();
+    };
+    let (Ok(roster), root) = (Roster::load(&db), mono::root(&db)) else {
+        return Vec::new();
+    };
+    drop(db);
+    let mut marks: Vec<HabitMark> = roster
+        .monos
+        .iter()
+        .flat_map(|captain| {
+            let habits = mono::habits::load(&root, &captain.id).unwrap_or_default();
+            mono::habits::occurrences(&habits, from, to, &Local)
+                .into_iter()
+                .filter_map(|run| {
+                    Some(HabitMark {
+                        mono: captain.label(),
+                        name: run.name,
+                        at: Local.timestamp_millis_opt(run.at).single()?.naive_local(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    marks.sort_by_key(|mark| mark.at);
+    marks
 }
 
 /// Whether anything of the own-domain setup is in use, so its settings show unfolded.
@@ -1801,6 +1969,52 @@ mod calendar_tests {
             );
             assert!(!view.feed.connected);
         });
+    }
+
+    #[gpui::test]
+    fn a_day_or_week_is_a_time_grid_with_a_habits_layer_that_is_remembered(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx, dir) = agenda(cx);
+        cx.simulate_resize(gpui::size(px(1200.), px(1400.)));
+        view.update(cx, |view, cx| view.activate(cx));
+        cx.run_until_parked();
+        let today = Local::now().date_naive();
+        click(cx, "agenda-span-day");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.span, Span::Day);
+            assert!(view.show_habits);
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("agenda-time-grid").is_some());
+        assert!(
+            cx.debug_bounds("agenda-now").is_some(),
+            "today has a now line"
+        );
+        assert!(cx.debug_bounds("agenda-grid").is_none(), "no month grid");
+        click(cx, "agenda-habits");
+        view.read_with(cx, |view, _| assert!(!view.show_habits));
+        click(cx, "agenda-span-week");
+        let monday = grid_days(Span::Week, today)[0];
+        let selector: &'static str = format!("agenda-day-{monday}").leak();
+        click(cx, selector);
+        view.read_with(cx, |view, _| assert_eq!(view.selected, monday));
+        cx.run_until_parked();
+        // The view comes back as it was left.
+        let saved = model::Service::new(&dir).calendar_view();
+        assert_eq!(saved.span, "week");
+        assert!(!saved.show_habits);
+    }
+
+    #[test]
+    fn a_day_steps_by_one_and_titles_itself() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert_eq!(grid_days(Span::Day, day), [day]);
+        assert!(in_span(Span::Day, day, day));
+        assert!(!in_span(Span::Day, day, day.succ_opt().unwrap()));
+        assert_eq!(span_title(Span::Day, day), "Monday 30 November 2026");
+        assert_eq!(Span::parse("day"), Span::Day);
+        assert_eq!(Span::parse("nonsense"), Span::Month);
     }
 
     #[gpui::test]

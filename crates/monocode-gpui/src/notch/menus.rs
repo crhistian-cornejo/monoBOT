@@ -80,7 +80,50 @@ pub(super) fn widget_items(look: &Look, widget: &Widget) -> Vec<MenuItem> {
     ]
 }
 
+/// What the notch's own menu offers (a right-click anywhere on it that is
+/// not a widget or a copy), by the ids `notch_action` runs.
+pub(super) fn notch_items() -> Vec<MenuItem> {
+    vec![
+        MenuAction::new("settings", "Notch Settings…").into(),
+        MenuItem::Separator,
+        MenuAction::new("hide", "Hide Notch").into(),
+    ]
+}
+
 impl Notch {
+    /// The notch itself was right-clicked.
+    pub(super) fn notch_menu(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_menu(notch_items(), at, window, cx, move |this, id, _, cx| {
+            this.notch_action(&id, cx);
+        });
+    }
+
+    /// Runs what was picked in the notch's menu.
+    pub(crate) fn notch_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        match id {
+            "settings" => {
+                self.set_open(true, cx);
+                self.set_tab(Tab::Settings, cx);
+                self.settings_page = settings::Page::General;
+            }
+            "hide" => self.hide(cx),
+            _ => {}
+        }
+    }
+
+    /// Takes the notch off the screen, as the user asked from the notch:
+    /// saved off at once, and the app closes the window once this event is
+    /// done (the window cannot close itself from inside its own handler).
+    pub(crate) fn hide(&mut self, cx: &mut Context<Self>) {
+        self.change_look(|look| look.shown = false, cx);
+        cx.defer(|cx| set_shown(false, cx));
+    }
+
     /// Shows `items` as AppKit's menu where the pointer is and runs the
     /// pick with `run`. The notch stays open while the menu is up. False
     /// where there is no native menu (other systems, tests).

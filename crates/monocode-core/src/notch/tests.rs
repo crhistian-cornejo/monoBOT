@@ -28,6 +28,24 @@ fn an_unreadable_or_odd_look_falls_back_field_by_field() {
 }
 
 #[test]
+fn the_notch_is_shown_unless_turned_off() {
+    // A look saved before the switch existed has no field: it stays shown.
+    let old = read(Some(r#"{"style":"island","opensOn":"click"}"#));
+    assert!(old.shown);
+    assert!(old.island(), "the rest of the old look is kept");
+    assert!(Look::default().shown);
+    // Turned off, it is saved off and read back off.
+    let hidden = Look {
+        shown: false,
+        ..old
+    };
+    let saved = to_json(&hidden);
+    assert!(saved.contains(r#""shown":false"#), "{saved}");
+    assert_eq!(read(Some(&saved)), hidden);
+    assert!(read(Some(&to_json(&Look::default()))).shown);
+}
+
+#[test]
 fn widgets_fill_the_first_row_with_room() {
     let shelf = [
         Widget::new("agents", 2),

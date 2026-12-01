@@ -81,6 +81,11 @@ impl AgentCalls {
 }
 
 impl Monos {
+    /// The delegations already in memory, without reading the store: a
+    /// delegation still awaited was recorded (and so loaded) this run.
+    pub(super) fn loaded_delegations(&self) -> &[Delegation] {
+        self.agent_calls.delegations.as_deref().unwrap_or_default()
+    }
     pub(super) fn delegations(&mut self) -> &mut Vec<Delegation> {
         let store = self.store.clone();
         self.agent_calls.delegations.get_or_insert_with(|| {

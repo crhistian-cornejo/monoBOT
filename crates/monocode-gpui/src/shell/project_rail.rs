@@ -929,6 +929,7 @@ impl Shell {
                         workspace::AppView::Automations,
                         self.workspace.sidebar_automations_visible,
                     ),
+                    (workspace::AppView::Tasks, true),
                 ]
                 .into_iter()
                 .filter(|(_, v)| *v)
@@ -945,6 +946,7 @@ impl Shell {
                             workspace::AppView::Notes => "rail-notes",
                             workspace::AppView::Automations => "rail-automations",
                             workspace::AppView::Workstreams => "rail-workstreams",
+                            workspace::AppView::Tasks => "rail-tasks",
                         },
                         view.label(),
                         glyph,
@@ -972,6 +974,7 @@ impl Shell {
                                 workspace::AppView::Notes => this.open_notes(w, cx),
                                 workspace::AppView::Automations => this.open_automations(w, cx),
                                 workspace::AppView::Workstreams => this.open_workstreams(w, cx),
+                                workspace::AppView::Tasks => this.open_tasks(w, cx),
                             }
                         }
                     }))

@@ -61,9 +61,21 @@ pub fn changes(before: &Levels, now: &Levels) -> Vec<Level> {
     changes
 }
 
+/// A running [`watch`]: its thread stops at its next reading once this is
+/// dropped, so a notch that is turned off reads nothing.
+#[derive(Debug)]
+pub struct Watch(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Reads the levels on a thread of its own and hands each change to
-/// `on_change`. The first reading is the baseline, not a change.
-pub fn watch(on_change: impl Fn(Level) + Send + 'static) -> std::io::Result<()> {
+/// `on_change`, until the returned [`Watch`] is dropped. The first reading
+/// is the baseline, not a change.
+pub fn watch(on_change: impl Fn(Level) + Send + 'static) -> std::io::Result<Watch> {
     watch_with(read, on_change)
 }
 
@@ -72,13 +84,19 @@ pub fn watch(on_change: impl Fn(Level) + Send + 'static) -> std::io::Result<()> 
 pub fn watch_with(
     read: fn() -> Levels,
     on_change: impl Fn(Level) + Send + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<Watch> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Watch(stop.clone());
     std::thread::Builder::new()
         .name("notch-levels".into())
         .spawn(move || {
+            let stop = || stop.load(std::sync::atomic::Ordering::Relaxed);
             let mut before = read();
-            loop {
+            while !stop() {
                 std::thread::sleep(EVERY);
+                if stop() {
+                    break;
+                }
                 let now = read();
                 for change in changes(&before, &now) {
                     on_change(change);
@@ -86,7 +104,7 @@ pub fn watch_with(
                 before = now;
             }
         })
-        .map(|_| ())
+        .map(|_| stopped)
 }
 
 /// A volume or brightness key the notch answers instead of the system.
@@ -422,6 +440,29 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_watch_stops_reading() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn counted() -> Levels {
+            READS.fetch_add(1, Ordering::SeqCst);
+            Levels::default()
+        }
+        let watch = watch_with(counted, |_| {}).unwrap();
+        std::thread::sleep(EVERY * 3);
+        assert!(READS.load(Ordering::SeqCst) >= 2, "it reads while watched");
+        drop(watch);
+        // A reading under way may still finish.
+        std::thread::sleep(EVERY * 2);
+        let after = READS.load(Ordering::SeqCst);
+        std::thread::sleep(EVERY * 3);
+        assert_eq!(
+            READS.load(Ordering::SeqCst),
+            after,
+            "and then reads no more"
+        );
+    }
 
     #[test]
     fn only_real_changes_are_told() {

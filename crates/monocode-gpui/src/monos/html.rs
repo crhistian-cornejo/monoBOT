@@ -16,7 +16,7 @@ use objc2_app_kit::{NSView, NSWindowOrderingMode};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol};
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 #[cfg(target_os = "macos")]
 use objc2_web_kit::{
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType,
@@ -49,35 +49,64 @@ define_class!(
     }
 );
 #[cfg(target_os = "macos")]
+struct GuardState {
+    app: gpui::AsyncApp,
+    /// The link viewer: the web may load, a new window opens in place, and
+    /// other schemes go to the system.
+    browse: bool,
+}
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "MonocodeArtifactNavigation"]
     #[thread_kind=MainThreadOnly]
-    #[ivars=gpui::AsyncApp]
+    #[ivars=GuardState]
     struct NavigationGuard;
     unsafe impl NSObjectProtocol for NavigationGuard {}
     unsafe impl WKNavigationDelegate for NavigationGuard {
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn decide(
             &self,
-            _: &WKWebView,
+            web: &WKWebView,
             action: &WKNavigationAction,
             reply: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
-            let url = unsafe { action.request().URL() }.and_then(|url| url.absoluteString());
-            if unsafe { action.navigationType() } == WKNavigationType::LinkActivated
-                && let Some(url) = url.as_ref()
-                && (url.to_string().starts_with("https://")
-                    || url.to_string().starts_with("http://"))
-            {
-                let url = url.to_string();
-                self.ivars().clone().update(|cx| cx.open_url(&url));
-            }
-            let allowed = url.is_none_or(|url| {
-                let s = url.to_string();
-                s.starts_with("about:blank") || s.starts_with("about:srcdoc")
-            });
-            reply.call((if allowed {
+            let url = unsafe { action.request().URL() }
+                .and_then(|url| url.absoluteString())
+                .map(|url| url.to_string());
+            let clicked = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
+            let state = self.ivars();
+            let policy = if state.browse {
+                // WKFrameInfo is not among the bindings' features: ask directly.
+                let new_window: bool = unsafe {
+                    let frame: Option<Retained<objc2::runtime::AnyObject>> =
+                        msg_send![action, targetFrame];
+                    frame.is_none()
+                };
+                match browse_policy(url.as_deref(), clicked, new_window) {
+                    BrowsePolicy::Allow => true,
+                    BrowsePolicy::InPlace => {
+                        let _ = unsafe { web.loadRequest(&action.request()) };
+                        false
+                    }
+                    BrowsePolicy::System(url) => {
+                        state.app.clone().update(|cx| cx.open_url(&url));
+                        false
+                    }
+                    BrowsePolicy::Refuse => false,
+                }
+            } else {
+                if clicked
+                    && let Some(url) = url.as_ref()
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    let url = url.clone();
+                    state.app.clone().update(|cx| cx.open_url(&url));
+                }
+                url.as_ref()
+                    .is_none_or(|s| s.starts_with("about:blank") || s.starts_with("about:srcdoc"))
+            };
+            reply.call((if policy {
                 WKNavigationActionPolicy::Allow
             } else {
                 WKNavigationActionPolicy::Cancel
@@ -85,6 +114,41 @@ define_class!(
         }
     }
 );
+/// What the link viewer does with a navigation.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq)]
+enum BrowsePolicy {
+    Allow,
+    /// A link that asked for a new window loads in this one.
+    InPlace,
+    /// A scheme only the system handles (`mailto:`, an app's own) on a click.
+    System(String),
+    Refuse,
+}
+#[cfg(any(target_os = "macos", test))]
+fn browse_policy(url: Option<&str>, clicked: bool, new_window: bool) -> BrowsePolicy {
+    let Some(url) = url else {
+        return BrowsePolicy::Allow;
+    };
+    let lower = url.to_ascii_lowercase();
+    let web = lower.starts_with("https://") || lower.starts_with("http://");
+    if web && new_window {
+        BrowsePolicy::InPlace
+    } else if web
+        || ["about:", "blob:", "data:"]
+            .iter()
+            .any(|s| lower.starts_with(s))
+    {
+        BrowsePolicy::Allow
+    } else if clicked
+        && let monocode_core::user_links::LinkTarget::External(url) =
+            monocode_core::user_links::classify_link(url)
+    {
+        BrowsePolicy::System(url)
+    } else {
+        BrowsePolicy::Refuse
+    }
+}
 #[cfg(target_os = "macos")]
 struct Hosted {
     clip: Retained<ArtifactClip>,
@@ -98,6 +162,16 @@ struct Markup {
     accent: gpui::Hsla,
     html: Arc<str>,
 }
+/// What the link viewer's web view loads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Browse {
+    Page(String),
+    /// A page that holds one video's player, loaded under `origin`.
+    Player {
+        html: String,
+        origin: String,
+    },
+}
 pub(crate) struct Html {
     body: String,
     /// An email's sanitized HTML, shown as its own page under a policy that runs no
@@ -107,6 +181,8 @@ pub(crate) struct Html {
         expect(dead_code, reason = "Only the native web views read it.")
     )]
     mail: bool,
+    /// A page or player from the web instead of generated markup.
+    browse: Option<Browse>,
     interactive: bool,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     markup: Option<Markup>,
@@ -196,6 +272,7 @@ impl Html {
         Self {
             body,
             mail,
+            browse: None,
             interactive: true,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             markup: None,
@@ -233,6 +310,46 @@ impl Html {
         }
         self.markup.as_ref().unwrap().html.clone()
     }
+    /// A web page or a video player for the link viewer.
+    pub(crate) fn browse(browse: Browse) -> Self {
+        let mut html = Self::with(String::new(), false);
+        html.browse = Some(browse);
+        html
+    }
+    pub(crate) fn browsing(&self) -> Option<&Browse> {
+        self.browse.as_ref()
+    }
+    /// The address the viewer is on now, after the user followed links.
+    pub(crate) fn current_url(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.borrow().as_ref()
+            && let Some(url) = unsafe { view.web.URL() }.and_then(|url| url.absoluteString())
+        {
+            return Some(url.to_string());
+        }
+        match self.browse.as_ref()? {
+            Browse::Page(url) => Some(url.clone()),
+            Browse::Player { .. } => None,
+        }
+    }
+    pub(crate) fn go_back(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = unsafe { view.web.goBack() };
+        }
+    }
+    pub(crate) fn go_forward(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = unsafe { view.web.goForward() };
+        }
+    }
+    pub(crate) fn reload(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = unsafe { view.web.reload() };
+        }
+    }
     /// Shows another body, such as the same email once its pictures landed.
     pub(crate) fn set_body(&mut self, body: String, cx: &mut Context<Self>) {
         if self.body != body {
@@ -265,7 +382,20 @@ impl gpui::Render for Html {
         #[cfg(target_os = "macos")]
         {
             let view = self.view.clone();
-            let html = self.markup();
+            let browse = self.browse.clone();
+            // A browsed page never reloads from markup: the key stays put.
+            let html = if browse.is_some() {
+                self.markup
+                    .get_or_insert_with(|| Markup {
+                        ink: crate::theme::content(1.),
+                        accent: crate::theme::accent_color(),
+                        html: Arc::from(""),
+                    })
+                    .html
+                    .clone()
+            } else {
+                self.markup()
+            };
             let app = cx.to_async();
             let interactive = self.interactive;
             canvas(
@@ -340,10 +470,33 @@ impl gpui::Render for Html {
                                 web_rect,
                                 &config,
                             );
-                            let guard = NavigationGuard::alloc(mtm).set_ivars(app.clone());
+                            let guard = NavigationGuard::alloc(mtm).set_ivars(GuardState {
+                                app: app.clone(),
+                                browse: browse.is_some(),
+                            });
                             let guard: Retained<NavigationGuard> = msg_send![super(guard), init];
                             web.setNavigationDelegate(Some(ProtocolObject::from_ref(&*guard)));
-                            web.loadHTMLString_baseURL(&NSString::from_str(&html), None);
+                            match &browse {
+                                Some(Browse::Page(url)) => {
+                                    web.setAllowsBackForwardNavigationGestures(true);
+                                    if let Some(url) =
+                                        NSURL::URLWithString(&NSString::from_str(url))
+                                    {
+                                        let _ =
+                                            web.loadRequest(&NSURLRequest::requestWithURL(&url));
+                                    }
+                                }
+                                Some(Browse::Player { html, origin }) => {
+                                    let base = NSURL::URLWithString(&NSString::from_str(origin));
+                                    let _ = web.loadHTMLString_baseURL(
+                                        &NSString::from_str(html),
+                                        base.as_deref(),
+                                    );
+                                }
+                                None => {
+                                    web.loadHTMLString_baseURL(&NSString::from_str(&html), None);
+                                }
+                            }
                             clip.addSubview(&web);
                             Hosted {
                                 clip,
@@ -449,6 +602,158 @@ impl gpui::Render for Html {
         }
     }
 }
+/// Whether this platform's web view can browse: elsewhere a page goes to the
+/// system browser.
+pub(crate) const fn can_browse() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// A link from a chat, opened in monoBOT's own window: a page with back,
+/// forward and reload, or one video's player. "Open in Browser" hands the
+/// address in view to the system.
+pub(crate) struct LinkViewer {
+    title: gpui::SharedString,
+    /// The address as clicked, for "Open in Browser" when the page has none.
+    url: String,
+    page: gpui::Entity<Html>,
+}
+
+/// The one viewer window, reused for every link.
+#[derive(Default)]
+struct ViewerWindow(Option<gpui::WindowHandle<LinkViewer>>);
+impl gpui::Global for ViewerWindow {}
+
+impl LinkViewer {
+    fn new(browse: Browse, title: String, url: String, cx: &mut Context<Self>) -> Self {
+        Self {
+            title: title.into(),
+            url,
+            page: cx.new(|_| Html::browse(browse)),
+        }
+    }
+    fn show(&mut self, browse: Browse, title: String, url: String, cx: &mut Context<Self>) {
+        self.page.read(cx).hide();
+        self.page = cx.new(|_| Html::browse(browse));
+        self.title = title.into();
+        self.url = url;
+        cx.notify();
+    }
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> &gpui::Entity<Html> {
+        &self.page
+    }
+}
+
+/// Opens `browse` in the viewer window, made the first time and brought
+/// forward after. `url` is what "Open in Browser" opens for a player.
+pub(crate) fn open_viewer(browse: Browse, title: String, url: String, cx: &mut gpui::App) {
+    let existing = cx.default_global::<ViewerWindow>().0;
+    if let Some(handle) = existing
+        && handle
+            .update(cx, |viewer, window, cx| {
+                viewer.show(browse.clone(), title.clone(), url.clone(), cx);
+                window.set_window_title(&title);
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        return;
+    }
+    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+        None,
+        gpui::size(gpui::px(1100.), gpui::px(760.)),
+        cx,
+    ));
+    let options = gpui::WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(title.clone().into()),
+            ..Default::default()
+        }),
+        focus: true,
+        ..Default::default()
+    };
+    if let Ok(handle) = cx.open_window(options, |_, cx| {
+        cx.new(|cx| LinkViewer::new(browse, title, url, cx))
+    }) {
+        cx.set_global(ViewerWindow(Some(handle)));
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+impl gpui::Render for LinkViewer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::theme::{background_base, content, icon_button, pane_fill};
+        use gpui::{FontWeight, Role, div, px};
+        let page = self.page.read(cx);
+        let player = matches!(page.browsing(), Some(Browse::Player { .. }));
+        let toolbar = div()
+            .id("link-viewer-toolbar")
+            .role(Role::Toolbar)
+            .aria_label("Link viewer")
+            .h(px(36.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(pane_fill())
+            .border_b_1()
+            .border_color(content(0.06))
+            .when(!player, |d| {
+                d.child(
+                    icon_button("link-viewer-back", "Back", "chevron-left")
+                        .on_click(cx.listener(|this, _, _, cx| this.page.read(cx).go_back())),
+                )
+                .child(
+                    icon_button("link-viewer-forward", "Forward", "chevron-right")
+                        .on_click(cx.listener(|this, _, _, cx| this.page.read(cx).go_forward())),
+                )
+            })
+            .child(
+                icon_button("link-viewer-reload", "Reload", "refresh-cw")
+                    .on_click(cx.listener(|this, _, _, cx| this.page.read(cx).reload())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(content(0.7))
+                    .child(self.title.clone()),
+            )
+            .child(
+                icon_button("link-viewer-browser", "Open in Browser", "external-link").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let url = this
+                            .page
+                            .read(cx)
+                            .current_url()
+                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                            .filter(|_| !player)
+                            .unwrap_or_else(|| this.url.clone());
+                        cx.open_url(&url);
+                    }),
+                ),
+            );
+        div()
+            .id("link-viewer")
+            .role(Role::Group)
+            .aria_label(self.title.clone())
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(background_base())
+            .text_color(content(1.))
+            .font_family(crate::fonts::ui())
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(self.page.clone()))
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl Drop for Html {
     fn drop(&mut self) {
@@ -468,5 +773,37 @@ mod tests {
         assert!(!html.contains("allow-same-origin"));
         assert!(html.contains("connect-src 'none'"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+    #[test]
+    fn the_link_viewer_keeps_the_web_and_hands_other_schemes_to_the_system() {
+        assert_eq!(
+            browse_policy(Some("https://example.com/a"), true, false),
+            BrowsePolicy::Allow
+        );
+        assert_eq!(
+            browse_policy(Some("https://example.com/new"), true, true),
+            BrowsePolicy::InPlace
+        );
+        assert_eq!(
+            browse_policy(Some("about:blank"), false, false),
+            BrowsePolicy::Allow
+        );
+        assert_eq!(
+            browse_policy(Some("mailto:a@b.c"), true, false),
+            BrowsePolicy::System("mailto:a@b.c".into())
+        );
+        // Unasked, nothing leaves the page; scripts and files never do.
+        assert_eq!(
+            browse_policy(Some("zoommtg://join"), false, false),
+            BrowsePolicy::Refuse
+        );
+        assert_eq!(
+            browse_policy(Some("file:///etc/passwd"), true, false),
+            BrowsePolicy::Refuse
+        );
+        assert_eq!(
+            browse_policy(Some("javascript:alert(1)"), true, false),
+            BrowsePolicy::Refuse
+        );
     }
 }

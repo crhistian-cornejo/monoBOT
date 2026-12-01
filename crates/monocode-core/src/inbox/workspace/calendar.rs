@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::BufReader;
 
+mod grid;
+pub use grid::{layout_together, planned_blocks, PlannedBlock, Timed};
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
@@ -29,6 +32,35 @@ pub struct NewEvent {
     pub end: String,
     pub timezone: String,
     pub description: String,
+}
+
+/// How the user last left the calendar: its span and whether the Captains' habits show.
+/// Kept beside the agenda, in the mail workspace's own folder.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CalendarView {
+    /// "day", "week" or "month".
+    pub span: String,
+    pub show_habits: bool,
+}
+
+impl Default for CalendarView {
+    fn default() -> Self {
+        Self {
+            span: "month".into(),
+            show_habits: true,
+        }
+    }
+}
+
+impl CalendarEvent {
+    /// Its start and end in milliseconds since the epoch, when both can be read.
+    pub fn span_millis(&self) -> Option<(i64, i64)> {
+        Some((
+            instant(&self.start).ok()?.timestamp_millis(),
+            instant(&self.end).ok()?.timestamp_millis(),
+        ))
+    }
 }
 
 fn instant(value: &str) -> Result<DateTime<chrono::FixedOffset>, String> {
@@ -163,6 +195,31 @@ impl Service {
                 .unwrap_or(0)
         });
         Ok(events)
+    }
+    /// The user's own events and the followed calendar's, as they are stored on this computer,
+    /// between `from` and `to` (milliseconds since the epoch), earliest first. It never asks
+    /// the network, so the menu bar can read it every minute.
+    pub fn agenda_on_disk(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, String> {
+        let mut events: Vec<CalendarEvent> = read_json(&self.path("agenda.json"))?;
+        events.extend(self.feed_events(from, to));
+        events.retain(|event| {
+            event
+                .span_millis()
+                .is_some_and(|(start, end)| start < to && end > from)
+        });
+        events.sort_by_key(|event| event.span_millis().map_or(0, |(start, _)| start));
+        Ok(events)
+    }
+    pub fn calendar_view(&self) -> CalendarView {
+        read_json(&self.path("calendar-view.json")).unwrap_or_default()
+    }
+    pub fn save_calendar_view(&self, view: &CalendarView) -> Result<(), String> {
+        let mut view = view.clone();
+        if !matches!(view.span.as_str(), "day" | "week" | "month") {
+            view.span = CalendarView::default().span;
+        }
+        let _guard = WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        write_json(&self.path("calendar-view.json"), &view)
     }
     /// Atomic import: unsupported recurrence or ambiguous floating/DST times
     /// reject the entire file instead of silently moving or dropping events.
@@ -500,6 +557,47 @@ mod tests {
             "local"
         )
         .is_err());
+    }
+
+    #[test]
+    fn the_calendar_view_is_remembered_and_the_disk_agenda_needs_no_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(dir.path());
+        assert_eq!(service.calendar_view(), CalendarView::default());
+        let view = CalendarView {
+            span: "week".into(),
+            show_habits: false,
+        };
+        service.save_calendar_view(&view).unwrap();
+        assert_eq!(service.calendar_view(), view);
+        service
+            .save_calendar_view(&CalendarView {
+                span: "year".into(),
+                show_habits: true,
+            })
+            .unwrap();
+        assert_eq!(service.calendar_view().span, "month");
+
+        // A remote mail server that does not exist is never asked.
+        service
+            .save_config(&super::super::Config {
+                mailflare_url: "https://private-mail.example.com".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let event = service
+            .create_event(NewEvent {
+                title: "Standup".into(),
+                start: "2026-11-30T09:00:00Z".into(),
+                end: "2026-11-30T09:15:00Z".into(),
+                ..NewEvent::default()
+            })
+            .unwrap();
+        let (start, end) = event.span_millis().unwrap();
+        assert_eq!(end - start, 15 * 60_000);
+        let found = service.agenda_on_disk(start - 1, start + 1).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(service.agenda_on_disk(end, end + 1).unwrap().is_empty());
     }
 
     #[test]

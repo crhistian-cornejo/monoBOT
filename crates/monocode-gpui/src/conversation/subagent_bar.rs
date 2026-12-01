@@ -128,7 +128,11 @@ impl Conversation {
         if let Some(b) = info {
             if let Some(branch) = &b.worktree_branch {
                 let wt_text = if b.changed_files > 0 {
-                    format!("{branch} · +{} file{}", b.changed_files, if b.changed_files == 1 { "" } else { "s" })
+                    format!(
+                        "{branch} · +{} file{}",
+                        b.changed_files,
+                        if b.changed_files == 1 { "" } else { "s" }
+                    )
                 } else {
                     branch.clone()
                 };
@@ -144,7 +148,11 @@ impl Conversation {
                         .child(wt_text),
                 );
             }
-            if b.terminal && b.worktree_branch.is_some() && b.changed_files > 0 && !b.worktree_applied {
+            if b.terminal
+                && b.worktree_branch.is_some()
+                && b.changed_files > 0
+                && !b.worktree_applied
+            {
                 let apply_id = b.task_id.clone();
                 let discard_id = b.task_id.clone();
                 bar = bar
@@ -235,8 +243,8 @@ impl Conversation {
 
         // Keep active & unapplied worktree items always visible; fold finished
         // items once there are active ones or more than 3 finished pills.
-        let show_finished = self.subagents_show_finished
-            || (active_items.is_empty() && finished_count <= 3);
+        let show_finished =
+            self.subagents_show_finished || (active_items.is_empty() && finished_count <= 3);
 
         let reduce_motion = cx.reduce_motion();
         let summary = if needs_input > 0 {
@@ -261,30 +269,25 @@ impl Conversation {
             )
         };
 
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if needs_input > 0 {
-                        tint(AMBER_400, 0.9)
-                    } else {
-                        content(0.55)
-                    })
-                    .child(icon("users", 12.).text_color(if needs_input > 0 {
-                        tint(AMBER_400, 0.9)
-                    } else {
-                        content(0.45)
-                    }))
-                    .child(summary.clone()),
-            );
+        let mut header = div().flex().items_center().justify_between().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if needs_input > 0 {
+                    tint(AMBER_400, 0.9)
+                } else {
+                    content(0.55)
+                })
+                .child(icon("users", 12.).text_color(if needs_input > 0 {
+                    tint(AMBER_400, 0.9)
+                } else {
+                    content(0.45)
+                }))
+                .child(summary.clone()),
+        );
 
         let mut actions = div().flex().items_center().gap_1p5();
         let can_toggle = finished_count > 0 && (!active_items.is_empty() || finished_count > 3);
@@ -361,17 +364,12 @@ impl Conversation {
 
         if !visible.is_empty() {
             container = container.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .children(
-                        visible
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, item)| self.subagent_pill(ix, item, reduce_motion, cx)),
-                    ),
+                div().flex().flex_wrap().items_center().gap_1p5().children(
+                    visible
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, item)| self.subagent_pill(ix, item, reduce_motion, cx)),
+                ),
             );
         }
 

@@ -18,7 +18,7 @@ pub fn validate(action: &str, input: &Value) -> Result<(), String> {
         // "shared" is the team's memory; "personal" keeps a fact learned in a group's seat out of the group's.
         "memory.add"=>"fact topic until shared personal","memory.replace"=>"find fact topic until shared personal","memory.remove"=>"find topic shared personal",
         "habits.add"=>"name instructions schedule","habits.update"=>"id name instructions schedule enabled","habits.run"|"habits.remove"=>"id",
-        "chat.card"=>"type repo number note sessionId options name instructions schedule",
+        "chat.card"=>"type repo number note sessionId options name instructions schedule id title context recommended url summary checks",
         "mail.list"=>"view query unread limit","mail.read"=>"id maxChars","mail.draft"=>"id text","mail.propose"=>"id account to cc subject text all",
         "mail.search"=>"query account limit oldestFirst","mail.connect"=>"address provider name shared",
         "calendar.list"=>"start end",

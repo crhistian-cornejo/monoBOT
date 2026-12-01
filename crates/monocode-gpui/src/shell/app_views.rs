@@ -15,6 +15,7 @@ impl Shell {
             AppView::Notes => "Notes",
             AppView::Automations => "Automations",
             AppView::Workstreams => "Workstreams",
+            AppView::Tasks => "Tasks",
         })
     }
 
@@ -226,6 +227,7 @@ impl Shell {
                 .workstreams_page
                 .clone()
                 .map(IntoElement::into_any_element),
+            AppView::Tasks => self.tasks.clone().map(IntoElement::into_any_element),
         }
     }
 
@@ -240,6 +242,7 @@ impl Shell {
                 .workstreams_page
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
+            Some(AppView::Tasks) => self.tasks.as_ref().map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -259,6 +262,31 @@ impl Shell {
                 Some(cx.new(|cx| crate::monos::WorkstreamsPage::new(monos, cx)));
         }
         self.show_app_view(AppView::Workstreams, window, cx);
+    }
+
+    /// The Tasks page. Its file lives in the app's data folder; it is read
+    /// and written off the UI thread by the view.
+    pub(crate) fn open_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_app_view(window, cx);
+        if self.tasks.is_none() {
+            let path = locked(&self.store)
+                .ok()
+                .and_then(|store| store.data_dir().map(monocode_core::tasks::path));
+            let view = cx.new(|cx| crate::tasks::Tasks::new(path, cx));
+            self.app_view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::tasks::Event, window, cx| match event {
+                    crate::tasks::Event::Close => this.close_app_view(window, cx),
+                },
+            ));
+            self.tasks = Some(view);
+        }
+        if let Some(tasks) = &self.tasks {
+            let monos = self.monos.clone();
+            tasks.update(cx, |tasks, cx| tasks.set_monos(monos, cx));
+        }
+        self.show_app_view(AppView::Tasks, window, cx);
     }
 
     pub(super) fn open_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {

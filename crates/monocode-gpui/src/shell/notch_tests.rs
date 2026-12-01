@@ -265,3 +265,85 @@ fn a_click_in_the_notch_opens_that_very_chat_in_focused(cx: &mut TestAppContext)
 fn a_click_in_the_notch_opens_that_very_chat_in_classic(cx: &mut TestAppContext) {
     a_click_in_the_notch_opens_that_very_chat(true, cx);
 }
+
+/// The notch's windows open now.
+fn notch_windows(cx: &mut TestAppContext) -> usize {
+    cx.update(|cx| {
+        cx.windows()
+            .iter()
+            .filter(|window| window.downcast::<Notch>().is_some())
+            .count()
+    })
+}
+
+/// Whether the saved look has the notch shown.
+fn saved_shown(window: WindowHandle<Shell>, cx: &mut TestAppContext) -> Option<bool> {
+    window
+        .update(cx, |shell, _, _| {
+            let store = locked(&shell.store).unwrap();
+            let saved = store.setting(monocode_core::notch::SETTING).unwrap();
+            saved.map(|saved| monocode_core::notch::read(Some(&saved)).shown)
+        })
+        .unwrap()
+}
+
+#[gpui::test]
+fn the_notch_hides_from_its_settings_and_comes_back_live(cx: &mut TestAppContext) {
+    let (window, notch, _) = shell_with_notch(false, cx);
+    window
+        .update(cx, |shell, _, cx| shell.follow_notch_switch(cx))
+        .unwrap();
+    assert_eq!(notch_windows(cx), 1);
+    // The switch at the top of its settings, clicked.
+    notch
+        .update(cx, |notch, _, cx| {
+            notch.set_open(true, cx);
+            notch.set_tab(crate::notch::Tab::Settings, cx);
+        })
+        .unwrap();
+    click(notch, "notch-shown".into(), cx);
+    assert_eq!(notch_windows(cx), 0, "its window is closed");
+    assert!(
+        window
+            .update(cx, |shell, _, _| shell.notch.is_none())
+            .unwrap()
+    );
+    assert!(!cx.update(|cx| crate::notch::shown(cx)));
+    assert_eq!(saved_shown(window, cx), Some(false), "and it stays off");
+    // What the notch would have shown does not break while it is off.
+    window
+        .update(cx, |shell, _, cx| shell.sync_notch(cx))
+        .unwrap();
+    settle(cx);
+    // Turned on again (as Settings does): it opens without a restart.
+    cx.update(|cx| crate::notch::set_shown(true, cx));
+    settle(cx);
+    assert_eq!(notch_windows(cx), 1, "its window is back");
+    assert!(
+        window
+            .update(cx, |shell, _, _| shell.notch.is_some())
+            .unwrap()
+    );
+    assert_eq!(saved_shown(window, cx), Some(true));
+    // "Hide Notch" in its own menu.
+    let reopened = cx.update(|cx| {
+        cx.windows()
+            .iter()
+            .find_map(|window| window.downcast::<Notch>())
+            .unwrap()
+    });
+    reopened
+        .update(cx, |notch, _, cx| notch.notch_action("hide", cx))
+        .unwrap();
+    settle(cx);
+    assert_eq!(notch_windows(cx), 0);
+    assert_eq!(saved_shown(window, cx), Some(false));
+    // And on, then off, from anywhere else in the app.
+    cx.update(|cx| crate::notch::set_shown(true, cx));
+    settle(cx);
+    assert_eq!(notch_windows(cx), 1);
+    cx.update(|cx| crate::notch::set_shown(false, cx));
+    settle(cx);
+    assert_eq!(notch_windows(cx), 0);
+    assert_eq!(saved_shown(window, cx), Some(false));
+}

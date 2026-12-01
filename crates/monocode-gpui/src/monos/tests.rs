@@ -6544,3 +6544,155 @@ fn a_groups_board_tab_draws_its_chat_as_a_swarm_board(cx: &mut TestAppContext) {
     visual.run_until_parked();
     assert!(visual.debug_bounds("swarm-member-cash").is_some());
 }
+
+/// Posts `cards` into the test Mono's chat and shows it.
+fn post_cards(s: &Setup, cards: &[Value], cx: &mut TestAppContext) {
+    s.manager.update(cx, |m, cx| {
+        m.settings = None;
+        m.configure_chat(&s.id, cx);
+        m.chats[&s.id].update(cx, |chat, cx| {
+            // No provider requests: a picked reply stays queued.
+            chat.settings.usage_limit = Some(Default::default());
+            let rows = std::iter::once(monocode_core::transcript::Row {
+                role: "user".into(),
+                text: "Plan the release".into(),
+                first: true,
+                sent_at: None,
+            })
+            .chain(cards.iter().map(|card| monocode_core::transcript::Row {
+                role: "mono-card".into(),
+                text: card.to_string(),
+                first: true,
+                sent_at: None,
+            }))
+            .collect();
+            assert!(chat.mono_append(rows, cx));
+        });
+        cx.notify();
+    });
+}
+
+fn mono_sent(s: &Setup, text: &str, visual: &mut gpui::VisualTestContext) -> bool {
+    s.manager.read_with(visual, |m, cx| {
+        m.roster
+            .get(&s.id)
+            .unwrap()
+            .outbox
+            .iter()
+            .any(|message| message.text == text)
+            || m.chats[&s.id]
+                .read(cx)
+                .mono_rows(cx)
+                .iter()
+                .any(|row| row.role == "user" && row.text == text)
+    })
+}
+
+#[gpui::test]
+fn decision_cards_fold_and_send_the_picked_option_to_the_captain(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let card = json!({
+        "type": "decision", "id": "db", "title": "Pick a database",
+        "context": "The app needs durable storage.",
+        "options": [{"label": "SQLite", "detail": "One local file"}, {"label": "Postgres"}],
+        "recommended": "SQLite",
+    });
+    post_cards(&s, &[card], cx);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    // Unanswered, it opens with its options and the recommended one marked.
+    assert!(visual.debug_bounds("mono-decision-card-db").is_some());
+    assert!(visual.debug_bounds("mono-decision-option-db-1").is_some());
+    assert!(
+        visual
+            .debug_bounds("mono-decision-recommended-db")
+            .is_some()
+    );
+
+    let header = visual.debug_bounds("mono-decision-toggle-db").unwrap();
+    visual.simulate_click(header.center(), Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(
+        visual.debug_bounds("mono-decision-option-db-0").is_none(),
+        "the header folds it"
+    );
+    let header = visual.debug_bounds("mono-decision-toggle-db").unwrap();
+    visual.simulate_click(header.center(), Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let option = visual
+        .debug_bounds("mono-decision-option-db-1")
+        .expect("unfolding shows the options again");
+
+    visual.simulate_click(option.center(), Default::default());
+    visual.run_until_parked();
+    assert!(
+        mono_sent(&s, "Postgres", visual),
+        "the pick goes to the Captain"
+    );
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    // Answered, it folds to its title and the pick.
+    assert!(visual.debug_bounds("mono-decision-card-db").is_some());
+    assert!(visual.debug_bounds("mono-decision-option-db-1").is_none());
+}
+
+#[gpui::test]
+fn ship_cards_fold_and_approve_the_pull_request(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let card = json!({
+        "type": "ship", "id": "s1", "title": "Ship search", "repo": "owner/app",
+        "number": 42, "summary": "Adds search", "checks": "12/12 passing",
+    });
+    post_cards(&s, &[card], cx);
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("mono-ship-open-s1").is_some());
+    let header = visual.debug_bounds("mono-ship-toggle-s1").unwrap();
+    visual.simulate_click(header.center(), Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("mono-ship-approve-s1").is_none());
+    let header = visual.debug_bounds("mono-ship-toggle-s1").unwrap();
+    visual.simulate_click(header.center(), Default::default());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let approve = visual.debug_bounds("mono-ship-approve-s1").unwrap();
+    visual.simulate_click(approve.center(), Default::default());
+    visual.run_until_parked();
+    assert!(mono_sent(&s, "Approved: ship owner/app#42", visual));
+}
+
+#[gpui::test]
+fn captain_rows_badge_what_needs_the_user(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let visual = &mut gpui::VisualTestContext::from_window(s.window.into(), cx);
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let badge: &'static str = format!("captain-needs-{}", s.id).leak();
+    let subtitle: &'static str = format!("captain-subtitle-{}", s.id).leak();
+    assert!(visual.debug_bounds(badge).is_none());
+    s.manager.update(visual, |m, cx| {
+        m.captain_needs.insert(s.id.clone(), 2);
+        cx.notify();
+    });
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    // Only Captain rows carry it; skip when this layout lists none.
+    if visual.debug_bounds(subtitle).is_some() {
+        assert!(visual.debug_bounds(badge).is_some());
+    }
+    // A recount with no launches waiting clears it.
+    s.manager
+        .update(visual, |m, cx| m.refresh_captain_needs(cx));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds(badge).is_none());
+}

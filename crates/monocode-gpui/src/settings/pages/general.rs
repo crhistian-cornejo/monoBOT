@@ -220,6 +220,25 @@ impl SettingsView {
                 )],
             ));
         }
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            workspace.push(self.row(
+                Some("show-notch"),
+                false,
+                "Show notch",
+                Some("The notch at the top of the screen shows what your agents are doing, what plays and what's next. Turn this off to hide it; bring it back here or from the menu bar icon's menu.".into()),
+                vec![self.toggle(
+                    "show-notch",
+                    "Show notch",
+                    crate::notch::shown(cx),
+                    false,
+                    cx,
+                    |_, on, cx| {
+                        crate::notch::set_shown(on, cx);
+                        cx.notify();
+                    },
+                )],
+            ));
+        }
         if monocode_core::keep_awake::AVAILABLE {
             workspace.push(self.row(
                 Some("keep-awake"),

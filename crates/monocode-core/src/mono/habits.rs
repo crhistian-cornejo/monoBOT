@@ -1,7 +1,7 @@
 //! The React Mono habit schedule, claiming and run-history policy.
 use super::files;
 use super::outcomes::ReportStatus;
-use chrono::{DateTime, Datelike, Duration, Local, Timelike};
+use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Timelike};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 pub const MAX: usize = 20;
@@ -381,6 +381,99 @@ pub fn report(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(4000).collect())
 }
 
+/// The most occurrences one habit gives a calendar range: an hourly habit over a long month.
+pub const OCCURRENCES_KEPT: usize = 24 * 42;
+
+impl Schedule {
+    /// Every time this schedule runs in `[from, to)` (milliseconds since the epoch) on the
+    /// clock of `zone`, earliest first, at most [`OCCURRENCES_KEPT`]. A wall time the clock
+    /// skips (a daylight-saving jump) has no run; one it repeats runs at its first instance.
+    /// Nothing for an invalid schedule or a range that runs backwards.
+    pub fn occurrences<Z: TimeZone>(&self, from: i64, to: i64, zone: &Z) -> Vec<i64> {
+        let (Ok(()), Some(first), Some(last)) = (
+            self.validate(),
+            DateTime::from_timestamp_millis(from),
+            DateTime::from_timestamp_millis(to),
+        ) else {
+            return Vec::new();
+        };
+        if to <= from {
+            return Vec::new();
+        }
+        let hour = self.time[..2].parse::<u32>().unwrap_or(9);
+        let minute = self.time[3..].parse::<u32>().unwrap_or(0);
+        let (first, last) = (
+            first.with_timezone(zone).date_naive(),
+            last.with_timezone(zone).date_naive(),
+        );
+        let mut found = Vec::new();
+        let mut day = first;
+        while day <= last && found.len() < OCCURRENCES_KEPT {
+            let weekday = day.weekday().num_days_from_sunday();
+            let times: Vec<(u32, u32)> = match self.schedule_kind.as_str() {
+                "hourly" => (0..24).map(|h| (h, self.minute)).collect(),
+                "weekdays" if !(1..=5).contains(&weekday) => Vec::new(),
+                "weekly" if weekday != self.day_of_week => Vec::new(),
+                _ => vec![(hour, minute)],
+            };
+            for (h, m) in times {
+                let Some(wall) = day.and_hms_opt(h, m, 0) else {
+                    continue;
+                };
+                let Some(at) = zone.from_local_datetime(&wall).earliest() else {
+                    continue;
+                };
+                let at = at.timestamp_millis();
+                if (from..to).contains(&at) && found.len() < OCCURRENCES_KEPT {
+                    found.push(at);
+                }
+            }
+            day = match day.succ_opt() {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        found
+    }
+}
+
+/// One run of a habit, as a calendar draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    pub habit_id: String,
+    pub name: String,
+    /// Milliseconds since the epoch.
+    pub at: i64,
+}
+
+/// The runs of the enabled habits in `[from, to)` on the clock of `zone`, earliest first. A
+/// wake the agent set for itself (`once`) runs only at its `next_run_at`.
+pub fn occurrences<Z: TimeZone>(habits: &[Habit], from: i64, to: i64, zone: &Z) -> Vec<Occurrence> {
+    let mut found: Vec<Occurrence> = habits
+        .iter()
+        .filter(|habit| habit.enabled)
+        .flat_map(|habit| {
+            let times = if habit.once {
+                let at = habit.next_run_at as i64;
+                if (from..to).contains(&at) {
+                    vec![at]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                habit.schedule.occurrences(from, to, zone)
+            };
+            times.into_iter().map(|at| Occurrence {
+                habit_id: habit.id.clone(),
+                name: habit.name.clone(),
+                at,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +524,103 @@ mod tests {
         assert!(!habit.due(scheduled_time + 20 * 60 * 1000));
         habit.skip_missed(scheduled_time + 20 * 60 * 1000).unwrap();
         assert!(habit.next_run_at > scheduled_time);
+    }
+
+    fn schedule(kind: &str, time: &str, minute: u32, day_of_week: u32) -> Schedule {
+        Schedule {
+            schedule_kind: kind.into(),
+            minute,
+            time: time.into(),
+            day_of_week,
+        }
+    }
+
+    fn ms(text: &str) -> i64 {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn schedules_expand_into_their_runs_in_a_range() {
+        let utc = chrono::Utc;
+        // Monday 30 November to Monday 7 December 2026.
+        let (from, to) = (ms("2026-11-30T00:00:00Z"), ms("2026-12-07T00:00:00Z"));
+        let daily = schedule("daily", "09:30", 0, 1).occurrences(from, to, &utc);
+        assert_eq!(daily.len(), 7);
+        assert_eq!(daily[0], ms("2026-11-30T09:30:00Z"));
+        let weekdays = schedule("weekdays", "08:00", 0, 1).occurrences(from, to, &utc);
+        assert_eq!(weekdays.len(), 5);
+        assert_eq!(*weekdays.last().unwrap(), ms("2026-12-04T08:00:00Z"));
+        let weekly = schedule("weekly", "17:00", 0, 3).occurrences(from, to, &utc);
+        assert_eq!(weekly, [ms("2026-12-02T17:00:00Z")], "Wednesday");
+        let hourly = schedule("hourly", "09:00", 15, 1).occurrences(from, from + 86_400_000, &utc);
+        assert_eq!(hourly.len(), 24);
+        assert_eq!(hourly[1], ms("2026-11-30T01:15:00Z"));
+        // The range is half open and an invalid schedule or range gives nothing.
+        let edge = schedule("daily", "00:00", 0, 1).occurrences(from, to, &utc);
+        assert_eq!(edge.first(), Some(&from));
+        assert!(!edge.contains(&to));
+        assert!(schedule("daily", "25:00", 0, 1)
+            .occurrences(from, to, &utc)
+            .is_empty());
+        assert!(schedule("daily", "09:00", 0, 1)
+            .occurrences(to, from, &utc)
+            .is_empty());
+    }
+
+    #[test]
+    fn runs_follow_the_wall_clock_across_daylight_saving() {
+        let madrid = chrono_tz::Europe::Madrid;
+        // Spain falls back on 25 October 2026: 09:00 is 07:00 UTC before, 08:00 UTC after.
+        let (from, to) = (ms("2026-10-24T00:00:00Z"), ms("2026-10-27T00:00:00Z"));
+        let runs = schedule("daily", "09:00", 0, 1).occurrences(from, to, &madrid);
+        assert_eq!(
+            runs,
+            [
+                ms("2026-10-24T07:00:00Z"),
+                ms("2026-10-25T08:00:00Z"),
+                ms("2026-10-26T08:00:00Z")
+            ]
+        );
+        // On the spring jump 02:30 does not exist, so that day has no run.
+        let (from, to) = (ms("2026-03-28T00:00:00Z"), ms("2026-03-31T00:00:00Z"));
+        let runs = schedule("daily", "02:30", 0, 1).occurrences(from, to, &madrid);
+        assert_eq!(runs.len(), 2);
+    }
+
+    #[test]
+    fn enabled_habits_and_wakes_become_calendar_occurrences() {
+        let utc = chrono::Utc;
+        let (from, to) = (ms("2026-11-30T00:00:00Z"), ms("2026-12-01T00:00:00Z"));
+        let habit = |name: &str, kind: &str, time: &str| {
+            let mut habit = Habit::new(
+                name.into(),
+                "Do it".into(),
+                schedule(kind, time, 0, 1),
+                from as u64,
+            )
+            .unwrap();
+            habit.id = name.into();
+            habit
+        };
+        let mut off = habit("Off", "daily", "10:00");
+        off.enabled = false;
+        let mut wake = habit("Wake", "daily", "23:00");
+        wake.once = true;
+        wake.next_run_at = ms("2026-11-30T12:00:00Z") as u64;
+        let mut late_wake = habit("Late", "daily", "23:00");
+        late_wake.once = true;
+        late_wake.next_run_at = to as u64;
+        let all = [habit("Digest", "daily", "09:00"), off, wake, late_wake];
+        let found = occurrences(&all, from, to, &utc);
+        let names: Vec<(&str, i64)> = found.iter().map(|o| (o.name.as_str(), o.at)).collect();
+        assert_eq!(
+            names,
+            [
+                ("Digest", ms("2026-11-30T09:00:00Z")),
+                ("Wake", ms("2026-11-30T12:00:00Z"))
+            ]
+        );
     }
 }

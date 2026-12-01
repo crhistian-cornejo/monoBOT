@@ -141,7 +141,12 @@ impl Delegations {
     pub(super) fn active_worktree_checkouts(&self) -> Vec<String> {
         self.tasks
             .values()
-            .filter_map(|live| live.delegation.worktree.as_ref().map(|w| w.checkout.clone()))
+            .filter_map(|live| {
+                live.delegation
+                    .worktree
+                    .as_ref()
+                    .map(|w| w.checkout.clone())
+            })
             .collect()
     }
 
@@ -1064,7 +1069,9 @@ impl Shell {
         let view = view.read(cx);
         let busy = view.busy || view.external_submission_pending();
         let needs_input = view.needs_approval();
-        let immediate_failure = (!busy).then(|| view.delegation_immediate_failure().map(str::to_owned)).flatten();
+        let immediate_failure = (!busy)
+            .then(|| view.delegation_immediate_failure().map(str::to_owned))
+            .flatten();
         let outcome = (!busy).then(|| view.external_outcome(cx));
 
         let (parent, needs_changed, should_settle, worker_for_settle) = {
@@ -1080,7 +1087,8 @@ impl Shell {
 
             // If a child asks for user approval/input while parent is in `mode: "wait"`,
             // end the wait immediately so the user can respond directly on the child.
-            if needs_input && !prev_needs
+            if needs_input
+                && !prev_needs
                 && let Some(waiter) = live.waiter.take()
             {
                 live._wait_timer = None;
@@ -1095,7 +1103,12 @@ impl Shell {
                 (parent, needs_changed, None, None)
             } else if !live.seen_busy {
                 // Child failed synchronously before transitioning to busy: settle as Failed.
-                (parent, needs_changed, immediate_failure.map(|err| (false, err)), None)
+                (
+                    parent,
+                    needs_changed,
+                    immediate_failure.map(|err| (false, err)),
+                    None,
+                )
             } else {
                 let (success, report) = outcome.unwrap_or_default();
                 if let Some(worker) = live.delegation.worktree.clone() {
@@ -1137,9 +1150,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 let (changed, cleaned) = work.await;
                 let _ = this.update(cx, |this, cx| {
-                    if cleaned
-                        && let Some(live) = this.delegations.tasks.get_mut(&task_id)
-                    {
+                    if cleaned && let Some(live) = this.delegations.tasks.get_mut(&task_id) {
                         live.delegation.worktree = None;
                     }
                     this.settle_delegation(&task_id, success, report, changed, cx);
@@ -1487,11 +1498,13 @@ mod tests {
                     json!({"task": "Do something else"}),
                     cx,
                 );
-                assert!(nested
-                    .try_recv()
-                    .unwrap()
-                    .unwrap_err()
-                    .contains("do the work yourself"));
+                assert!(
+                    nested
+                        .try_recv()
+                        .unwrap()
+                        .unwrap_err()
+                        .contains("do the work yourself")
+                );
 
                 // Simulate child starting its turn.
                 shell.sessions[&child].update(cx, |v, cx| v.test_turn(true, "Working", cx));
@@ -1597,11 +1610,13 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(refused
-            .try_recv()
-            .unwrap()
-            .unwrap_err()
-            .contains("turned off"));
+        assert!(
+            refused
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("turned off")
+        );
 
         // Re-enable and set parent to ReadOnly: child cannot escalate to full-access.
         cx.update(|cx| cx.set_global(crate::settings::Preferences::default()));
@@ -1623,7 +1638,10 @@ mod tests {
         let child = started["childSessionId"].as_i64().unwrap();
         window
             .update(cx, |shell, _, cx| {
-                assert_eq!(shell.sessions[&child].read(cx).settings.access, AccessMode::ReadOnly);
+                assert_eq!(
+                    shell.sessions[&child].read(cx).settings.access,
+                    AccessMode::ReadOnly
+                );
             })
             .unwrap();
 
@@ -1656,11 +1674,13 @@ mod tests {
                 )
             })
             .unwrap();
-        assert!(overflow
-            .try_recv()
-            .unwrap()
-            .unwrap_err()
-            .contains("concurrent"));
+        assert!(
+            overflow
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("concurrent")
+        );
     }
 
     #[gpui::test]
@@ -1693,8 +1713,14 @@ mod tests {
         assert_eq!(dirty, vec![10]);
         assert!(restored.is_child(11));
         assert!(restored.is_child(12));
-        assert_eq!(restored.tasks["del-running"].delegation.state, WorkState::Cancelled);
-        assert_eq!(restored.tasks["del-done"].delegation.state, WorkState::ResultAvailable);
+        assert_eq!(
+            restored.tasks["del-running"].delegation.state,
+            WorkState::Cancelled
+        );
+        assert_eq!(
+            restored.tasks["del-done"].delegation.state,
+            WorkState::ResultAvailable
+        );
         let _ = cx;
     }
 }

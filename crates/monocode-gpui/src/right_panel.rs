@@ -4,13 +4,19 @@
 //! tab while the chat in view has an orchestration board, an Agents tab
 //! while its Claude chat has subagents or workflows, and a Simulator tab on
 //! a Mac while the iOS Simulator connector is on and the project is an iOS
-//! or Swift project.
+//! or Swift project. An In flight tab lists what the Captains track while
+//! anything is in flight, unless the user moved it to a popover.
+//!
+//! With focus in the panel, Ctrl+Tab / Ctrl+Shift+Tab (or ⌘⇧] / ⌘⇧[) move
+//! between its tabs; the tab strip is a Tab stop whose arrows, Home and End
+//! pick a tab and Enter or Down moves into it.
 use crate::{
     agents_pane::AgentsPane,
     changes::Changes,
     explorer::Explorer,
     git_status::{GitChanged, ProjectGit},
     history::History,
+    monos::in_flight::{InFlightChanged, InFlightPane},
     project_tabs::{TabLabel, TabReveal, tab_button},
     simulator_pane::SimulatorPane,
     swarm::SwarmPanel,
@@ -18,11 +24,54 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontFeatures,
-    FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Role, SharedString,
-    Stateful, StyleRefinement, Subscription, Task, WeakEntity, Window, div, prelude::*, px,
+    FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Role,
+    SharedString, Stateful, StyleRefinement, Subscription, Task, WeakEntity, Window, actions, div,
+    prelude::*, px,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
+
+actions!(
+    right_panel,
+    [
+        NextRightTab,
+        PreviousRightTab,
+        FirstRightTab,
+        LastRightTab,
+        FocusRightPane
+    ]
+);
+
+/// The panel's keys. Its context sits inside the workspace's, so Ctrl+Tab
+/// and ⌘⇧] / ⌘⇧[ move between its tabs while focus is in it and between
+/// the session tabs everywhere else. main.rs calls it beside
+/// `explorer::bind`, before the keymap settings snapshot the defaults.
+pub(crate) fn bind(cx: &mut App) {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let panel = Some("RightPanel");
+    let strip = Some("RightPanelTabs");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-tab", NextRightTab, panel),
+        KeyBinding::new("ctrl-shift-tab", PreviousRightTab, panel),
+        KeyBinding::new(&format!("{modifier}-shift-]"), NextRightTab, panel),
+        KeyBinding::new(&format!("{modifier}-}}"), NextRightTab, panel),
+        KeyBinding::new(&format!("{modifier}-shift-["), PreviousRightTab, panel),
+        KeyBinding::new(&format!("{modifier}-{{"), PreviousRightTab, panel),
+        KeyBinding::new("ctrl-tab", NextRightTab, strip),
+        KeyBinding::new("ctrl-shift-tab", PreviousRightTab, strip),
+        KeyBinding::new("right", NextRightTab, strip),
+        KeyBinding::new("left", PreviousRightTab, strip),
+        KeyBinding::new("home", FirstRightTab, strip),
+        KeyBinding::new("end", LastRightTab, strip),
+        KeyBinding::new("enter", FocusRightPane, strip),
+        KeyBinding::new("space", FocusRightPane, strip),
+        KeyBinding::new("down", FocusRightPane, strip),
+    ]);
+}
 
 pub(crate) const WIDTH_MIN: f32 = 220.;
 /// Files, History and the rest read as a column beside the chat; wider,
@@ -78,6 +127,10 @@ pub(crate) enum RightTab {
     /// The Claude chat in view's subagents and workflows, live, while it has
     /// any. Never part of the saved order.
     Agents,
+    /// What the Captains track: launched sessions, open pull requests and
+    /// ship cards, awaited delegations and running habits, while there is
+    /// any and the list is pinned here. Never part of the saved order.
+    InFlight,
 }
 impl RightTab {
     fn label(self) -> &'static str {
@@ -89,13 +142,32 @@ impl RightTab {
             Self::Swarm => "Swarm",
             Self::Simulator => "Simulator",
             Self::Agents => "Agents",
+            Self::InFlight => "In flight",
+        }
+    }
+    /// What the tab shows, for its tip and for assistive technology.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Files => "The project's files",
+            Self::Changes => "Uncommitted changes",
+            Self::Graph => "Commits and branches",
+            Self::Terminal => "The project's terminal",
+            Self::Swarm => "The board of this chat's swarm",
+            Self::Simulator => "The booted iOS Simulator",
+            Self::Agents => "This chat's subagents and workflows",
+            Self::InFlight => "What your Captains are tracking",
         }
     }
     /// Tabs that come and go, outside the saved and reorderable order.
     fn transient(self) -> bool {
         matches!(
             self,
-            Self::Terminal | Self::Changes | Self::Swarm | Self::Simulator | Self::Agents
+            Self::Terminal
+                | Self::Changes
+                | Self::Swarm
+                | Self::Simulator
+                | Self::Agents
+                | Self::InFlight
         )
     }
     /// loadRightPanelTabOrder: unique known tabs, the missing ones appended.
@@ -157,6 +229,37 @@ pub(crate) fn pane_header(id: &'static str, label: &'static str) -> Stateful<gpu
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(content(0.85))
+}
+
+/// A tab's empty state: an icon over a note that says what will show up.
+pub(crate) fn pane_empty(
+    id: &'static str,
+    glyph: &'static str,
+    message: &'static str,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Status)
+        .aria_label(message)
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .py_8()
+        .text_center()
+        .child(icon(glyph, 16.).text_color(content(0.45)))
+        .child(
+            div()
+                .max_w(px(240.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(content(0.5))
+                .child(message),
+        )
+        .into_any_element()
 }
 
 /// GitChangesPanel's `IconAction`: a 20px square, ink at 55%.
@@ -306,7 +409,13 @@ pub(crate) struct RightPanel {
     pub changes: Entity<Changes>,
     pub history: Entity<History>,
     focus: FocusHandle,
+    /// The tab strip, a Tab stop of its own in the title bar.
+    tabs_focus: FocusHandle,
     tab: RightTab,
+    /// A Swarm, Agents or In flight tab that was selected when it went away
+    /// (or when the app closed): it is selected again when it comes back,
+    /// unless the user picked another tab in between.
+    restore: Option<RightTab>,
     order: Vec<RightTab>,
     shown: bool,
     sidebar_tab: Option<RightTab>,
@@ -318,6 +427,9 @@ pub(crate) struct RightPanel {
     simulator: Option<Entity<SimulatorPane>>,
     git: Entity<ProjectGit>,
     pub(crate) agents: Entity<AgentsPane>,
+    pub(crate) in_flight: Entity<InFlightPane>,
+    /// Whether the In flight tab is offered: pinned, with work in flight.
+    in_flight_tab: bool,
     /// Whether the Swarm tab ends the strip.
     swarm_tab: bool,
     /// Whether the Agents tab follows it: the chat in view has agents.
@@ -366,7 +478,12 @@ impl RightPanel {
         let history = cx.new(|cx| History::new(git.clone(), window, cx));
         let swarm = cx.new(SwarmPanel::new);
         let agents = cx.new(AgentsPane::new);
+        let in_flight = cx.new(InFlightPane::new);
         let subscriptions = vec![
+            cx.subscribe(&in_flight, |this, pane, _: &InFlightChanged, cx| {
+                let offered = pane.read(cx).offered();
+                this.set_in_flight_tab(offered, cx);
+            }),
             cx.observe(&git, |_, _, cx| cx.notify()),
             cx.subscribe(&git, |this, _, _: &GitChanged, cx| {
                 this.project_changed(cx);
@@ -390,6 +507,9 @@ impl RightPanel {
         let mut panel = Self {
             tabs,
             focus: cx.focus_handle(),
+            tabs_focus: cx.focus_handle().tab_stop(true),
+            restore: matches!(tab, RightTab::Swarm | RightTab::Agents | RightTab::InFlight)
+                .then_some(tab),
             explorer,
             changes,
             history,
@@ -397,6 +517,8 @@ impl RightPanel {
             simulator: None,
             git,
             agents,
+            in_flight,
+            in_flight_tab: false,
             swarm_tab: false,
             agents_tab: false,
             simulator_tab: false,
@@ -410,7 +532,7 @@ impl RightPanel {
             // the project is an iOS one is not known yet; Explorer stands in.
             tab: if matches!(
                 tab,
-                RightTab::Swarm | RightTab::Agents | RightTab::Simulator
+                RightTab::Swarm | RightTab::Agents | RightTab::Simulator | RightTab::InFlight
             ) {
                 RightTab::Files
             } else {
@@ -425,7 +547,7 @@ impl RightPanel {
             drag: None,
             reveal: None,
             skip_click: false,
-            tab_bounds: (0..7).map(|_| Default::default()).collect(),
+            tab_bounds: (0..8).map(|_| Default::default()).collect(),
             _subscriptions: subscriptions,
         };
         panel.check_ios_project(cx);
@@ -450,6 +572,9 @@ impl RightPanel {
         if self.simulator_tab {
             tabs.push(RightTab::Simulator);
         }
+        if self.in_flight_tab {
+            tabs.push(RightTab::InFlight);
+        }
         tabs
     }
     pub(crate) fn tab_button_parts(
@@ -465,6 +590,7 @@ impl RightPanel {
             RightTab::Swarm => ("right-panel-tab-Swarm", "users"),
             RightTab::Simulator => ("right-panel-tab-Simulator", "smart-phone"),
             RightTab::Agents => ("right-panel-tab-Agents", "bot"),
+            RightTab::InFlight => ("right-panel-tab-InFlight", "rocket"),
         };
         let label = match tab {
             // A Chief run's members are the user's monos.
@@ -562,9 +688,9 @@ impl RightPanel {
         self.simulator_tab = enabled;
         if enabled && self.restore_simulator && self.tab == RightTab::Files {
             self.restore_simulator = false;
-            self.select(RightTab::Simulator, cx);
+            self.show(RightTab::Simulator, cx);
         } else if !enabled && self.tab == RightTab::Simulator {
-            self.select(RightTab::Files, cx);
+            self.show(RightTab::Files, cx);
         } else {
             cx.notify();
         }
@@ -600,10 +726,17 @@ impl RightPanel {
             return;
         }
         self.agents_tab = enabled;
-        if !enabled && self.tab == RightTab::Agents {
-            self.select(RightTab::Files, cx);
-        }
+        self.transient_changed(RightTab::Agents, enabled, cx);
         cx.emit(PanelEvent::AgentsTab);
+        cx.notify();
+    }
+    /// Adds or removes the In flight tab; Explorer takes over when it goes.
+    fn set_in_flight_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.in_flight_tab == enabled {
+            return;
+        }
+        self.in_flight_tab = enabled;
+        self.transient_changed(RightTab::InFlight, enabled, cx);
         cx.notify();
     }
     /// Adds or removes the Swarm tab; Explorer takes over when it goes.
@@ -612,10 +745,20 @@ impl RightPanel {
             return;
         }
         self.swarm_tab = enabled;
-        if !enabled && self.tab == RightTab::Swarm {
-            self.select(RightTab::Files, cx);
-        }
+        self.transient_changed(RightTab::Swarm, enabled, cx);
         cx.notify();
+    }
+    /// A transient tab came or went. Going while selected, Explorer takes
+    /// over and the tab is remembered; coming back, it is selected again if
+    /// Explorer still stands in for it.
+    fn transient_changed(&mut self, tab: RightTab, enabled: bool, cx: &mut Context<Self>) {
+        if !enabled && self.tab == tab {
+            self.show(RightTab::Files, cx);
+            self.restore = Some(tab);
+        } else if enabled && self.restore == Some(tab) && self.tab == RightTab::Files {
+            self.restore = None;
+            self.show(tab, cx);
+        }
     }
     /// Adds or removes the Terminal tab; Explorer takes over when it goes.
     pub(crate) fn set_terminal_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -624,7 +767,7 @@ impl RightPanel {
         }
         self.terminal_tab = enabled;
         if !enabled && self.tab == RightTab::Terminal {
-            self.select(RightTab::Files, cx);
+            self.show(RightTab::Files, cx);
         }
         cx.notify();
     }
@@ -655,7 +798,12 @@ impl RightPanel {
         self.shown = shown;
         self.sync_panes(cx);
     }
+    /// The user's pick: a remembered tab no longer comes back.
     pub(crate) fn select(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        self.restore = None;
+        self.show(tab, cx);
+    }
+    fn show(&mut self, tab: RightTab, cx: &mut Context<Self>) {
         self.restore_simulator = false;
         if self.tab != tab {
             self.reveal = Some(TabReveal::new(tab, self.tab));
@@ -697,18 +845,51 @@ impl RightPanel {
             a.set_shown(shown && tab == RightTab::Agents, cx)
         });
     }
+    fn has_project(&self, cx: &App) -> bool {
+        let project = self.git.read(cx).project();
+        !project.is_empty() && project != "~"
+    }
     pub(crate) fn focus_pane(&self, window: &mut Window, cx: &mut App) {
         let focus = match (self.shown, self.tab) {
-            (true, RightTab::Files) => self.explorer.focus_handle(cx),
+            // Without a project folder Explorer draws no focus target: the
+            // panel keeps focus so its keys keep working.
+            (true, RightTab::Files) if self.has_project(cx) => self.explorer.focus_handle(cx),
             (true, RightTab::Graph) => self.history.focus_handle(cx),
             (true, RightTab::Simulator) if self.simulator_tab => self
                 .simulator
                 .as_ref()
                 .map_or_else(|| self.focus.clone(), |s| s.focus_handle(cx)),
             (true, RightTab::Agents) => self.agents.focus_handle(cx),
+            (true, RightTab::InFlight) => self.in_flight.focus_handle(cx),
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
+    }
+    /// Moves `delta` tabs along the strip, wrapping, or to an end with
+    /// `delta` of `isize::MIN` / `isize::MAX`.
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let tabs = self.tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let len = tabs.len() as isize;
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+        let next = match delta {
+            isize::MIN => 0,
+            isize::MAX => len - 1,
+            _ => (at + delta).rem_euclid(len),
+        };
+        self.select(tabs[next as usize], cx);
+    }
+    /// Ctrl+Tab and the like with focus in the panel: the next tab, and
+    /// focus moves into it.
+    fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.step(delta, cx);
+        self.focus_pane(window, cx);
+    }
+    #[cfg(test)]
+    pub(crate) fn tabs_focus(&self) -> &FocusHandle {
+        &self.tabs_focus
     }
     pub(crate) fn finish_opening(&self, window: &mut Window, cx: &mut App) {
         if self.focus.is_focused(window) {
@@ -809,6 +990,8 @@ impl RightPanel {
             .map(|d| (d.tab, d.offset));
         let tabs = self.tabs();
         let count = tabs.len();
+        // The ring marks the selected tab while the strip has keyboard focus.
+        let ring = self.tabs_focus.is_focused(window) && window.last_input_was_keyboard();
         let tabs: Vec<AnyElement> = tabs
             .into_iter()
             .enumerate()
@@ -861,6 +1044,17 @@ impl RightPanel {
                             },
                         )),
                     )
+                    .when(ring && active, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "right-panel-tab-focus-ring".into())
+                                .absolute()
+                                .inset_0()
+                                .rounded_md()
+                                .border_2()
+                                .border_color(content(0.8)),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
@@ -868,7 +1062,22 @@ impl RightPanel {
             .id("right-panel-tabs")
             .debug_selector(|| "right-panel-tabs".into())
             .role(Role::TabList)
-            .aria_label("Project")
+            .aria_label(format!(
+                "Project tools: {}, {}",
+                self.tab.label(),
+                self.tab.description()
+            ))
+            .track_focus(&self.tabs_focus)
+            .key_context("RightPanelTabs")
+            .on_action(cx.listener(|this, _: &NextRightTab, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousRightTab, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &FirstRightTab, _, cx| this.step(isize::MIN, cx)))
+            .on_action(cx.listener(|this, _: &LastRightTab, _, cx| this.step(isize::MAX, cx)))
+            .on_action(cx.listener(|this, _: &FocusRightPane, window, cx| {
+                if this.shown {
+                    this.focus_pane(window, cx);
+                }
+            }))
             .h(px(TITLE_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
@@ -915,6 +1124,7 @@ impl Render for RightPanel {
                 .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
                 .into_any_element(),
             RightTab::Agents => self.agents.clone().into_any_element(),
+            RightTab::InFlight => self.in_flight.clone().into_any_element(),
             RightTab::Simulator if self.simulator_tab => self.simulator(cx).into_any_element(),
             // The connector was switched off, or the project is not an iOS
             // one, while its tab was open.
@@ -929,8 +1139,13 @@ impl Render for RightPanel {
         div()
             .id("right-panel")
             .track_focus(&self.focus)
+            .key_context("RightPanel")
+            .on_action(cx.listener(|this, _: &NextRightTab, window, cx| this.cycle(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousRightTab, window, cx| this.cycle(-1, window, cx)),
+            )
             .role(Role::Group)
-            .aria_label("Project tools")
+            .aria_label(format!("Project tools: {}", self.tab.label()))
             .size_full()
             .min_h_0()
             .flex()
@@ -963,5 +1178,123 @@ mod tests {
         );
         assert_eq!(format_integer(1234567), "1,234,567");
         assert_eq!(format_integer(12), "12");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// The title bar's strip and the panel, as the shell lays them out.
+    struct Frame(Entity<RightPanel>);
+    impl Render for Frame {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let panel = self.0.read(cx);
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(panel.tabs.clone())
+                .child(self.0.clone())
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Entity<RightPanel>, VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            bind(cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
+                let panel = cx.new(|cx| {
+                    RightPanel::new(
+                        git,
+                        RightTab::Files,
+                        vec![RightTab::Files, RightTab::Graph],
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|_| Frame(panel))
+            })
+            .unwrap()
+        });
+        let panel = window.root(cx).unwrap().read_with(cx, |f, _| f.0.clone());
+        let visual = VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        (panel, visual)
+    }
+
+    #[gpui::test]
+    fn ctrl_tab_in_the_panel_moves_between_its_tabs(cx: &mut TestAppContext) {
+        let (panel, mut visual) = open(cx);
+        panel.update(&mut visual, |panel, cx| {
+            panel.set_shown(true, cx);
+            panel.set_terminal_tab(true, cx);
+        });
+        visual.update(|window, cx| {
+            let focus = panel.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        visual.run_until_parked();
+        // Files, Terminal, History.
+        visual.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Terminal);
+        visual.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+        visual.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Files);
+        visual.simulate_keystrokes("ctrl-shift-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+    }
+
+    #[gpui::test]
+    fn the_tab_strip_takes_arrows_and_shows_its_focus(cx: &mut TestAppContext) {
+        let (panel, mut visual) = open(cx);
+        panel.update(&mut visual, |panel, cx| panel.set_shown(true, cx));
+        visual.update(|window, cx| {
+            let focus = panel.read(cx).tabs_focus().clone();
+            window.focus(&focus, cx);
+        });
+        visual.simulate_keystrokes("right");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("right-panel-tab-focus-ring").is_some(),
+            "the keyboard shows where focus is"
+        );
+        visual.simulate_keystrokes("home");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Files);
+        visual.simulate_keystrokes("end");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+        // A click on a tab is a pointer: no ring.
+        let files = visual
+            .debug_bounds("right-panel-tab-Explorer")
+            .expect("Explorer tab");
+        visual.simulate_click(files.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Files);
+        assert!(visual.debug_bounds("right-panel-tab-focus-ring").is_none());
+    }
+
+    #[gpui::test]
+    fn a_transient_tab_that_comes_back_is_selected_again(cx: &mut TestAppContext) {
+        let (panel, mut visual) = open(cx);
+        panel.update(&mut visual, |panel, cx| {
+            panel.set_swarm_tab(true, cx);
+            panel.select(RightTab::Swarm, cx);
+            // The chat with the board leaves the view, then comes back.
+            panel.set_swarm_tab(false, cx);
+            assert_eq!(panel.tab(), RightTab::Files);
+            panel.set_swarm_tab(true, cx);
+            assert_eq!(panel.tab(), RightTab::Swarm);
+            // Picked away from in between, it stays put.
+            panel.set_swarm_tab(false, cx);
+            panel.select(RightTab::Graph, cx);
+            panel.set_swarm_tab(true, cx);
+            assert_eq!(panel.tab(), RightTab::Graph);
+        });
     }
 }

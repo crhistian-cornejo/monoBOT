@@ -115,6 +115,10 @@ pub fn rows(shelf: &[Widget]) -> usize {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Look {
+    /// Whether the notch is on screen at all. Off, its window is closed and
+    /// nothing behind it (the player, the clipboard, the levels) is watched;
+    /// saved looks from before this switch read as shown.
+    pub shown: bool,
     pub style: String,
     pub opens_on: String,
     /// Whether a finished turn raises a notice, or only changes the count.
@@ -154,6 +158,7 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
+            shown: true,
             style: "notch".into(),
             opens_on: "hover".into(),
             finished_notices: true,

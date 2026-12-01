@@ -963,7 +963,7 @@ impl Shell {
     }
 
     /// The single sidebar's foot, as Capy's: Settings on the left, then the
-    /// app's pages as icons (Inbox, Notes, Automations, Workstreams), each
+    /// app's pages as icons (Inbox, Notes, Automations, Tasks, Workstreams), each
     /// lit while it is open. A page hidden in Sidebar options stays hidden here.
     pub(super) fn sidebar_bottom_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let unread = self
@@ -975,6 +975,7 @@ impl Shell {
             ("Inbox", "inbox"),
             ("Notes", "note"),
             ("Automations", "zap"),
+            ("Tasks", "check-circle"),
             ("Workstreams", "git-branch-2"),
         ]
         .into_iter()
@@ -1029,6 +1030,7 @@ impl Shell {
                         "Notes" => this.open_notes(window, cx),
                         "Automations" => this.open_automations(window, cx),
                         "Workstreams" => this.open_workstreams(window, cx),
+                        "Tasks" => this.open_tasks(window, cx),
                         _ => (),
                     }))
             }))
@@ -1144,6 +1146,23 @@ mod tests {
         window
             .update(visual, |shell, _, _| assert!(shell.app_search.is_some()))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn tasks_open_as_a_page_from_the_foot(cx: &mut TestAppContext) {
+        let (window, _, _) = super::super::tests::window(cx);
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let page = visual.debug_bounds("sidebar-page-Tasks").unwrap();
+        visual.simulate_click(page.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert_eq!(shell.app_view_label(), Some("Tasks"))
+            })
+            .unwrap();
+        visual.refresh().unwrap();
+        assert!(visual.debug_bounds("tasks").is_some());
     }
 
     #[gpui::test]

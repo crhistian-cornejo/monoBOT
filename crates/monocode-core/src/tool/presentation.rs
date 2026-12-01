@@ -1181,7 +1181,10 @@ mod visual_tests {
     fn delegate_tools_present_cleanly_under_every_provider_name() {
         for (name, expected) in [
             ("orchestrator_capabilities", DelegateStep::Capabilities),
-            ("mcp__monocode_delegate__delegate_task", DelegateStep::Delegate),
+            (
+                "mcp__monocode_delegate__delegate_task",
+                DelegateStep::Delegate,
+            ),
             ("monocode_delegate:task_status", DelegateStep::Status),
             ("monocode_delegate.task_cancel", DelegateStep::Cancel),
         ] {

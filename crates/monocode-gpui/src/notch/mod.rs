@@ -293,6 +293,8 @@ pub(crate) struct Notch {
     /// When the level last changed, for the edge's light.
     level_at: Option<Instant>,
     level_task: Option<Task<()>>,
+    /// The thread reading the levels; dropped, it stops.
+    level_watch: Option<monocode_core::notch::system::Watch>,
     /// Where the system's levels and the taken keys report.
     level_sender: Option<async_channel::Sender<monocode_core::notch::system::Level>>,
     /// Tries again to take the keys while the system does not allow it yet.
@@ -368,6 +370,24 @@ impl EventEmitter<NotchEvent> for Notch {}
 #[derive(Default)]
 struct NotchWindows(std::collections::HashSet<gpui::WindowId>);
 impl gpui::Global for NotchWindows {}
+
+/// Whether the user wants the notch on screen (`Look::shown`), as the app
+/// last heard it. The shell follows it: off closes the notch's window and
+/// stops everything it watches; on opens it again, without a restart.
+pub(crate) struct Shown(pub bool);
+impl gpui::Global for Shown {}
+
+/// Whether the notch is wanted on screen; until the saved look is read, yes.
+pub(crate) fn shown(cx: &App) -> bool {
+    cx.try_global::<Shown>().is_none_or(|shown| shown.0)
+}
+
+/// Shows or hides the notch, from anywhere in the app (the notch's own
+/// settings and menu, the app's Settings, the menu bar). The shell saves the
+/// choice and opens or closes the window.
+pub(crate) fn set_shown(shown: bool, cx: &mut App) {
+    cx.set_global(Shown(shown));
+}
 
 /// Whether every open window is a notch (the app has nothing else left).
 pub(crate) fn only_notches_left(cx: &App) -> bool {
@@ -534,6 +554,7 @@ impl Notch {
             level_clear: None,
             level_at: None,
             level_task: None,
+            level_watch: None,
             level_sender: None,
             keys_task: None,
             media: None,
@@ -710,6 +731,36 @@ impl Notch {
             }
         }
         (self.save)(model::to_json(&self.look), cx);
+        cx.notify();
+    }
+
+    /// Stops all the notch watches and every clock it keeps, and gives the
+    /// volume and brightness keys back to the system: a hidden notch costs
+    /// nothing. Something may still hold the entity; it stays quiet.
+    pub(crate) fn shut_down(&mut self, cx: &mut Context<Self>) {
+        self.hover = None;
+        self.expiry = None;
+        self.ticker = None;
+        self.motion = None;
+        self._pointer = None;
+        self.responsive = None;
+        self.level = None;
+        self.level_clear = None;
+        self.level_task = None;
+        self.level_watch = None;
+        self.level_sender = None;
+        self.keys_task = None;
+        platform::set_system_keys(false);
+        self.media_commands = None;
+        self.media_task = None;
+        self.media_tick = None;
+        self.lyrics_task = None;
+        self.clips_task = None;
+        self.clip_copied = None;
+        self.face = Default::default();
+        self.queue = Default::default();
+        self.dictating = Default::default();
+        self.open = false;
         cx.notify();
     }
 
@@ -2040,6 +2091,15 @@ impl Notch {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.set_open(true, cx)))
                     })
+                    // Its own menu: its settings, or hiding it. A widget or a
+                    // copy under the pointer shows its own menu instead.
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.notch_menu(event.position, window, cx);
+                        }),
+                    )
                     .child(body(
                         is_island,
                         self.look.edge && (shape != Shape::Quiet || is_island),
@@ -2099,12 +2159,28 @@ impl Notch {
 #[derive(Clone)]
 pub(crate) struct Handle {
     pub entity: Entity<Notch>,
+    pub window: WindowHandle<Notch>,
 }
 
 impl Handle {
     pub(crate) fn from_window(window: WindowHandle<Notch>, cx: &mut App) -> Option<Self> {
         let entity = window.update(cx, |_, _, cx| cx.entity()).ok()?;
-        Some(Self { entity })
+        Some(Self { entity, window })
+    }
+
+    /// Takes the notch off the screen: everything it watches stops and its
+    /// window closes. Saving the choice is the caller's.
+    pub(crate) fn close(self, cx: &mut App) {
+        self.entity.update(cx, |notch, cx| notch.shut_down(cx));
+        let id = self.window.window_id();
+        if let Some(notches) = cx.try_global::<NotchWindows>()
+            && notches.0.contains(&id)
+        {
+            cx.global_mut::<NotchWindows>().0.remove(&id);
+        }
+        let _ = self
+            .window
+            .update(cx, |_, window, _| window.remove_window());
     }
 }
 

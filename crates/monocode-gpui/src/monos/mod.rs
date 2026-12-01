@@ -24,6 +24,7 @@ pub(crate) mod html;
 #[cfg(target_os = "windows")]
 mod html_windows;
 mod images;
+pub(crate) mod in_flight;
 mod mail_card;
 mod mail_connect;
 mod mail_workspace;
@@ -295,6 +296,10 @@ pub(crate) struct Monos {
     /// Every project open in the app, which the Principal reaches.
     app_projects: Vec<String>,
     card_refresh: HashMap<String, u64>,
+    /// How many of each Captain's launched sessions wait on the user (an
+    /// approval, a question or a choice), for the badge on its sidebar row.
+    /// Counted with the cards, outside the sidebar's render.
+    captain_needs: HashMap<String, usize>,
     session_filters: filters::Filters,
     session_filter_anchor: AnchorSlot,
     app_results: HashMap<(i64, String), (String, Result<serde_json::Value, String>)>,
@@ -434,6 +439,11 @@ impl Monos {
             // downloaded update install.
             crate::quit(cx);
         } else if id == "notch" {
+            // A hidden notch comes back on screen; the shell opens its window.
+            if !crate::notch::shown(cx) {
+                crate::notch::set_shown(true, cx);
+                return;
+            }
             #[cfg(target_os = "windows")]
             if let Some(live) = self.live.clone()
                 && live.update(cx, |live, cx| live.open_notch(cx))
@@ -679,6 +689,7 @@ impl Monos {
             handoffs: HashSet::new(),
             app_projects: Vec::new(),
             card_refresh: HashMap::new(),
+            captain_needs: HashMap::new(),
             session_filters,
             session_filter_anchor: AnchorSlot::default(),
             app_results: HashMap::new(),
@@ -1993,6 +2004,31 @@ impl Monos {
     }
     /// The Code zone's Monos, then its workstreams (the project's, when
     /// one is given), as ProjectRail and the inset sidebar list them.
+    /// Count, for each Captain's badge, the sessions it launched that wait
+    /// on the user. Reads the shell, so never call it while the shell
+    /// renders the sidebar.
+    pub(super) fn refresh_captain_needs(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let needs: HashMap<String, usize> = self
+            .roster
+            .monos
+            .iter()
+            .filter(|mono| !mono.launches.is_empty())
+            .filter_map(|mono| {
+                let count = cards::launch_views(mono, owner.read(cx), cx)
+                    .values()
+                    .filter(|view| view.state == "input")
+                    .count();
+                (count > 0).then(|| (mono.id.clone(), count))
+            })
+            .collect();
+        if needs != self.captain_needs {
+            self.captain_needs = needs;
+            cx.notify();
+        }
+    }
     /// A Captain's second line: the first line of the latest thing it said,
     /// else what it is for.
     fn captain_subtitle(&self, mono: &Mono, cx: &App) -> SharedString {
@@ -2266,6 +2302,14 @@ impl Monos {
                     && !compact
                     && !original;
                 let subtitle = captain.then(|| self.captain_subtitle(&mono, cx));
+                let needs = if captain {
+                    self.captain_needs.get(&mono.id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                // A working Captain's last line catches the light; reduced
+                // motion keeps it still.
+                let shimmer = state == "working" && !cx.reduce_motion();
                 let id = mono.id.clone();
                 let options = id.clone();
                 let context = id.clone();
@@ -2358,7 +2402,19 @@ impl Monos {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .child(div().truncate().child(mono.label()))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .min_w_0()
+                                                .child(
+                                                    div().min_w_0().truncate().child(mono.label()),
+                                                )
+                                                .when(needs > 0, |d| {
+                                                    d.child(captain_needs_badge(&mono.id, needs))
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .debug_selector({
@@ -2369,7 +2425,25 @@ impl Monos {
                                                 .text_size(px(12.))
                                                 .line_height(px(16.))
                                                 .text_color(content(0.5))
-                                                .child(subtitle),
+                                                .child(if shimmer {
+                                                    crate::pulse::looping(
+                                                        SharedString::from(format!(
+                                                            "captain-shimmer-{}",
+                                                            mono.id
+                                                        )),
+                                                        Duration::from_millis(1600),
+                                                        crate::pulse::Rate::Steady,
+                                                        move |turn| {
+                                                            crate::activity::shimmer(
+                                                                subtitle.to_string(),
+                                                                turn * 1.6,
+                                                            )
+                                                        },
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    subtitle.into_any_element()
+                                                }),
                                         )
                                         .into_any_element(),
                                     None => div()
@@ -2725,4 +2799,29 @@ impl gpui::Render for Monos {
             )
             .into_any_element()
     }
+}
+
+/// The count on a Captain's row of its launched sessions waiting on the user.
+fn captain_needs_badge(id: &str, needs: usize) -> AnyElement {
+    let id = id.to_string();
+    div()
+        .debug_selector(move || format!("captain-needs-{id}"))
+        .flex_shrink_0()
+        .h(px(16.))
+        .min_w(px(16.))
+        .px_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(crate::theme::warning().opacity(0.16))
+        .text_color(crate::theme::warning())
+        .text_size(px(10.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(if needs > 99 {
+            "99+".to_string()
+        } else {
+            needs.to_string()
+        })
+        .into_any_element()
 }

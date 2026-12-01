@@ -6,7 +6,7 @@ use super::*;
 use crate::notch::{Handle, NotchEvent};
 use crate::notifications::approvals::InputKind;
 use monocode_core::notch::{
-    self as model, Activity, Ask, Call, Face, Feed, Personal, Recent, Talk, Upcoming,
+    self as model, Activity, Ask, Call, Face, Feed, Look, Personal, Recent, Talk, Upcoming,
 };
 use std::path::Path;
 
@@ -36,9 +36,75 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let (saved, data) = saved.await;
             let _ = this.update(cx, |this, cx| {
-                this.open_notch(model::read(saved.as_deref()), cx);
+                let look = model::read(saved.as_deref());
+                crate::notch::set_shown(look.shown, cx);
+                this.follow_notch_switch(cx);
+                if look.shown {
+                    this.open_notch(look, cx);
+                }
+                // The terminals' sessions are followed even while the notch
+                // is off, so it knows them the moment it comes back.
                 if let Some(data) = data {
                     this.start_notch_hooks(&data, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Follows the notch's on/off switch (`crate::notch::set_shown`), from
+    /// wherever it is turned: off closes the window, on opens it again.
+    pub(super) fn follow_notch_switch(&mut self, cx: &mut Context<Self>) {
+        self.observations
+            .push(cx.observe_global::<crate::notch::Shown>(|this, cx| {
+                this.apply_notch_switch(crate::notch::shown(cx), cx)
+            }));
+    }
+
+    fn apply_notch_switch(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if !shown {
+            if let Some(handle) = self.notch.take() {
+                self.notch_sync = None;
+                self.notch_talk = None;
+                let look = Look {
+                    shown: false,
+                    ..handle.entity.read(cx).look.clone()
+                };
+                handle.close(cx);
+                self.save_notch_look(look, cx);
+            }
+            return;
+        }
+        if self.notch.is_some() {
+            return;
+        }
+        // The saved look, with the switch on, read and saved off the
+        // interface thread; it opens with that look.
+        let store = self.store.clone();
+        let saved = cx.background_executor().spawn(async move {
+            let store = locked(&store).ok()?;
+            let saved = store.setting(model::SETTING).ok().flatten();
+            let mut look = model::read(saved.as_deref());
+            if !look.shown {
+                look.shown = true;
+                let _ = store.save_setting(model::SETTING, &model::to_json(&look));
+            }
+            Some(look)
+        });
+        cx.spawn(async move |this, cx| {
+            let look = saved.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if !crate::notch::shown(cx) {
+                    // Turned off again meanwhile: it stays saved off.
+                    this.save_notch_look(
+                        Look {
+                            shown: false,
+                            ..look
+                        },
+                        cx,
+                    );
+                } else if this.notch.is_none() {
+                    this.open_notch(look, cx);
                 }
             });
         })
@@ -140,6 +206,19 @@ impl Shell {
                 }
             }
         }));
+    }
+
+    /// Saves the notch's look off the interface thread.
+    fn save_notch_look(&self, look: Look, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let json = model::to_json(&look);
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok(store) = locked(&store) {
+                    let _ = store.save_setting(model::SETTING, &json);
+                }
+            })
+            .detach();
     }
 
     fn open_notch(&mut self, look: model::Look, cx: &mut Context<Self>) {

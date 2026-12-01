@@ -1159,7 +1159,7 @@ impl Monos {
     /// MonoSidebarHeader lives in the base page, so routed pages replace its
     /// tabs and close control together with the overview body.
     pub(super) fn original_overview_header(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1211,11 +1211,16 @@ impl Monos {
             .into_any_element()
     }
     pub(crate) fn overview_controls(
-        &self,
+        &mut self,
         expand_label: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.current().is_none() {
+            return div().into_any_element();
+        }
+        // In flight, as a popover from the header.
+        let in_flight = self.in_flight_button(cx);
         let Some(mono) = self.current() else {
             return div().into_any_element();
         };
@@ -1337,6 +1342,7 @@ impl Monos {
                         })),
                 )
             })
+            .child(in_flight)
             .child(
                 icon_button("mono-activity", "Show activity", "list-bullet")
                     .debug_selector(|| "mono-activity".into())
@@ -1366,7 +1372,20 @@ impl Monos {
             self.pause_changes(cx);
         }
         let body = match self.overview_tab {
-            OverviewTab::Overview => self.dashboard(mono, window, cx),
+            OverviewTab::Overview => {
+                let dashboard = self.dashboard(mono, window, cx);
+                match self.in_flight_section(cx) {
+                    Some(section) => div()
+                        .size_full()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(section)
+                        .child(div().flex_1().min_h_0().child(dashboard))
+                        .into_any_element(),
+                    None => dashboard,
+                }
+            }
             OverviewTab::Sessions => self.session_list(mono, cx),
             OverviewTab::Habits => self.habits_list(mono, cx),
             OverviewTab::Documents => self.document_list(mono, cx),

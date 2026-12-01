@@ -23,6 +23,15 @@ pub(crate) struct Overview {
 
 impl Overview {
     pub(super) fn new(manager: Entity<Monos>, cx: &mut Context<Self>) -> Self {
+        // The Captains are still being made: their store is read next turn,
+        // when the right panel's In flight tab can start following them.
+        let captains = manager.downgrade();
+        cx.defer(move |cx| {
+            if let Some(monos) = captains.upgrade() {
+                let store = monos.read(cx).store.clone();
+                super::in_flight::register(captains, store, cx);
+            }
+        });
         Self {
             manager: manager.downgrade(),
             focus: cx.focus_handle(),

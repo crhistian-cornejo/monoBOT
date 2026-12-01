@@ -10,21 +10,43 @@ const SHOWN: Duration = Duration::from_millis(1600);
 /// The level's wings.
 pub(super) const LEVEL_WING: u32 = 104;
 
+/// The levels' channel, made once: see `watch_levels`.
+struct LevelChannel(async_channel::Sender<Level>, async_channel::Receiver<Level>);
+
+impl Default for LevelChannel {
+    fn default() -> Self {
+        let (sender, receiver) = async_channel::unbounded();
+        Self(sender, receiver)
+    }
+}
+
+impl gpui::Global for LevelChannel {}
+
+impl LevelChannel {
+    fn pair(&self) -> (async_channel::Sender<Level>, async_channel::Receiver<Level>) {
+        (self.0.clone(), self.1.clone())
+    }
+}
+
 impl Notch {
     /// Starts reading the system's levels (macOS only, never in tests).
     pub(super) fn watch_levels(&mut self, cx: &mut Context<Self>) {
         if cfg!(test) || !cfg!(any(target_os = "macos", target_os = "windows")) {
             return;
         }
-        let (sender, levels) = async_channel::unbounded();
+        // One channel for the app's life: the system's key tap is made once
+        // and keeps the sender it was given, so a notch turned off and on
+        // again still hears the keys.
+        let (sender, levels) = cx.default_global::<LevelChannel>().pair();
+        // What came while the notch was off is old news.
+        while levels.try_recv().is_ok() {}
         let watched = sender.clone();
-        if platform::watch_levels(move |level| {
+        let Ok(watch) = platform::watch_levels(move |level| {
             let _ = watched.try_send(level);
-        })
-        .is_err()
-        {
+        }) else {
             return;
-        }
+        };
+        self.level_watch = Some(watch);
         self.level_sender = Some(sender);
         self.level_task = Some(cx.spawn(async move |this, cx| {
             while let Ok(level) = levels.recv().await {

@@ -13,6 +13,8 @@ pub(crate) enum AppView {
     Automations,
     /// Multi-day work run by an orchestrator, on a page of its own.
     Workstreams,
+    /// The user's tasks, as a list or a board.
+    Tasks,
 }
 impl AppView {
     pub fn label(self) -> &'static str {
@@ -21,6 +23,7 @@ impl AppView {
             Self::Notes => "Notes",
             Self::Automations => "Automations",
             Self::Workstreams => "Workstreams",
+            Self::Tasks => "Tasks",
         }
     }
     pub fn icon(self) -> &'static str {
@@ -29,6 +32,7 @@ impl AppView {
             Self::Notes => "note",
             Self::Automations => "zap",
             Self::Workstreams => "git-branch-2",
+            Self::Tasks => "check-circle",
         }
     }
 }

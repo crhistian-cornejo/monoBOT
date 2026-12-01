@@ -99,6 +99,7 @@ mod syntax;
 mod tab_label;
 mod tab_motion;
 mod tab_tile;
+mod tasks;
 mod terminal;
 mod text_morph;
 mod theme;
@@ -541,6 +542,7 @@ fn main() {
             popover::bind(cx);
             cx.set_prompt_builder(modal::prompt_builder);
             explorer::bind(cx);
+            right_panel::bind(cx);
             history::bind(cx);
             diff_view::bind(cx);
             fonts::init(cx);

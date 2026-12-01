@@ -291,9 +291,9 @@ impl SettingsView {
     ) -> AnyElement {
         use monocode_core::menu_bar as live;
         let description = if cfg!(target_os = "windows") {
-            "One thing in the tray while it has something to say: a plan's usage, the agents at work, what plays, or the processor and memory. Its number shows in the icon and the rest in its tooltip. Windows may keep a new icon in the overflow until you drag it out."
+            "One thing in the tray while it has something to say: a plan's usage, the agents at work, Now & Next (your calendar's current and next event), what plays, or the processor and memory. Its number shows in the icon and the rest in its tooltip. Windows may keep a new icon in the overflow until you drag it out."
         } else {
-            "One thing beside the menu bar icon, as part of it, while it has something to say: a plan's usage (its logo and each window), the agents at work, what plays, or the processor and memory. The icon's menu changes it too."
+            "One thing beside the menu bar icon, as part of it, while it has something to say: a plan's usage (its logo and each window), the agents at work, Now & Next (your calendar's current and next event), what plays, or the processor and memory. The icon's menu changes it too."
         };
         let options = live::CHOICES
             .into_iter()

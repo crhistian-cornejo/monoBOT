@@ -740,8 +740,10 @@ impl Protocol {
                 // configuration options; broken transports, auth errors and
                 // request timeouts still fail the turn.
                 let lower = detail.to_lowercase();
-                if matches!(kind, Kind::Grok | Kind::Fx | Kind::Devin | Kind::Antigravity)
-                    && !timed_out
+                if matches!(
+                    kind,
+                    Kind::Grok | Kind::Fx | Kind::Devin | Kind::Antigravity
+                ) && !timed_out
                     && ![
                         "timed out",
                         "not running",
@@ -770,8 +772,12 @@ impl Protocol {
             || lower.contains("expired token");
         if auth_issue {
             let hint = match kind {
-                Kind::Droid => Some("Run `droid` once in Terminal to sign in to Factory, then retry."),
-                Kind::Devin => Some("Run `devin auth login` in Terminal (or set DEVIN_API_KEY), then retry."),
+                Kind::Droid => {
+                    Some("Run `droid` once in Terminal to sign in to Factory, then retry.")
+                }
+                Kind::Devin => {
+                    Some("Run `devin auth login` in Terminal (or set DEVIN_API_KEY), then retry.")
+                }
                 Kind::Antigravity => Some("Run `agy auth login` in Terminal, then retry."),
                 _ => None,
             };
@@ -847,13 +853,13 @@ impl Protocol {
                     self.approvals
                         .insert(id.clone(), (v["id"].clone(), "acp".into(), permission));
                     let read = matches!(kind, Some("read" | "search"));
-                    let is_delegate_mcp =
-                        crate::orchestration::delegate::configured(&self.request.settings.environment)
-                            && (known.is_some_and(|t| {
-                                crate::tool::delegate_tool(&t.name).is_some()
-                            }) || tool["title"].as_str().is_some_and(|t| {
-                                crate::tool::delegate_tool(t).is_some()
-                            }));
+                    let is_delegate_mcp = crate::orchestration::delegate::configured(
+                        &self.request.settings.environment,
+                    ) && (known
+                        .is_some_and(|t| crate::tool::delegate_tool(&t.name).is_some())
+                        || tool["title"]
+                            .as_str()
+                            .is_some_and(|t| crate::tool::delegate_tool(t).is_some()));
                     let planning = self.probe
                         || self.request.settings.plan
                         || self.request.settings.access == AccessMode::ReadOnly;

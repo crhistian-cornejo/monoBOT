@@ -372,7 +372,13 @@ impl SimulatorPane {
                     }
                     Input::Scroll { dx, dy, .. } => {
                         while let Ok(more) = queue.try_recv() {
-                            if let (_, Input::Scroll { dx: mdx, dy: mdy, .. }) = more {
+                            if let (
+                                _,
+                                Input::Scroll {
+                                    dx: mdx, dy: mdy, ..
+                                },
+                            ) = more
+                            {
                                 *dx += mdx;
                                 *dy += mdy;
                             } else {

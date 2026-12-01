@@ -2156,7 +2156,7 @@ pub(crate) fn ask_for_system_keys() -> bool {
 /// elsewhere the core reads them.
 pub(crate) fn watch_levels(
     on_change: impl Fn(monocode_core::notch::system::Level) + Send + 'static,
-) -> std::io::Result<()> {
+) -> std::io::Result<monocode_core::notch::system::Watch> {
     #[cfg(all(target_os = "windows", not(test)))]
     return monocode_core::notch::system::watch_with(win::audio::read, on_change);
     #[cfg(not(all(target_os = "windows", not(test))))]

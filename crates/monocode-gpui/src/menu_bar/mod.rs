@@ -9,6 +9,7 @@
 //! accounts' usage (which keep refreshing on their own) and, only while the
 //! system's load is chosen, one reading every two seconds. At rest it does no
 //! work.
+mod calendar;
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) mod mac;
 pub(crate) mod mark;
@@ -18,7 +19,7 @@ mod windows;
 use crate::notch::Notch;
 use crate::settings::Preferences;
 use gpui::{App, AppContext, Context, Entity, Subscription, Task};
-use monocode_core::menu_bar::{self as model, Item, Now, System, Usage};
+use monocode_core::menu_bar::{self as model, Agenda, Item, Now, System, Usage};
 use std::time::Duration;
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -42,6 +43,9 @@ impl Bar {
 const SETTLE: Duration = Duration::from_millis(300);
 /// How often the system is read while its load is chosen.
 const SYSTEM_EVERY: Duration = Duration::from_secs(2);
+/// How often the calendar is read while Now & Next is chosen: its minutes
+/// left change once a minute.
+const CALENDAR_EVERY: Duration = Duration::from_secs(30);
 /// The notch opens a moment after the workspace window: how long to look
 /// for it.
 const NOTCH_TRIES: u32 = 30;
@@ -51,11 +55,13 @@ pub(crate) struct LiveBar {
     remaining: bool,
     notch: Option<Entity<Notch>>,
     system: System,
+    agenda: Agenda,
     /// What sits beside the icon now.
     pub(crate) shown: Option<Item>,
     bar: Option<Bar>,
     settle: Option<Task<()>>,
     system_task: Option<Task<()>>,
+    calendar_task: Option<Task<()>>,
     notch_search: Option<Task<()>>,
     subscriptions: Vec<Subscription>,
     _clicks: Task<()>,
@@ -80,16 +86,30 @@ impl LiveBar {
             remaining: false,
             notch: None,
             system: System::default(),
+            agenda: Agenda::default(),
             shown: None,
             bar: Bar::new(sender),
             settle: None,
             system_task: None,
+            calendar_task: None,
             notch_search: None,
             subscriptions,
             _clicks: clicks,
         };
         this.set_preferences(prefs, cx);
         this.look_for_notch(cx);
+        // Hiding the notch closes its window and showing it opens a new one:
+        // forget the old entity and look for the new window.
+        this.subscriptions
+            .push(cx.observe_global::<crate::notch::Shown>(|this, cx| {
+                this.notch = None;
+                this.notch_search = None;
+                if crate::notch::shown(cx) {
+                    this.look_for_notch(cx);
+                } else {
+                    this.update_item(cx);
+                }
+            }));
         this
     }
 
@@ -105,6 +125,7 @@ impl LiveBar {
         self.choice = choice;
         self.remaining = prefs.show_remaining_usage;
         self.watch_system(cx);
+        self.watch_calendar(cx);
         self.ask_usage(cx);
         self.update_item(cx);
     }
@@ -179,6 +200,43 @@ impl LiveBar {
         }));
     }
 
+    /// Reads today's events every half minute while Now & Next is chosen.
+    /// The Agenda keeps them on disk (its own events and the followed
+    /// calendar's cache); this never asks the network.
+    fn watch_calendar(&mut self, cx: &mut Context<Self>) {
+        if self.choice != "calendar" || cfg!(test) {
+            self.calendar_task = None;
+            self.agenda = Agenda::default();
+            return;
+        }
+        if self.calendar_task.is_some() {
+            return;
+        }
+        let data_dir = crate::data_dir();
+        self.calendar_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let dir = data_dir.clone();
+                let agenda = cx
+                    .background_executor()
+                    .spawn(async move { calendar::read(&dir, chrono::Local::now()) })
+                    .await;
+                let kept = this.update(cx, |this, cx| this.set_agenda(agenda, cx));
+                if kept.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(CALENDAR_EVERY).await;
+            }
+        }));
+    }
+
+    /// Today's events, as Now & Next reads them.
+    pub(crate) fn set_agenda(&mut self, agenda: Agenda, cx: &mut Context<Self>) {
+        if self.agenda != agenda {
+            self.agenda = agenda;
+            self.settle(cx);
+        }
+    }
+
     /// The accounts keep refreshing a provider's usage once it is asked for.
     fn ask_usage(&mut self, cx: &mut Context<Self>) {
         let (Some(accounts), Some(kind)) =
@@ -220,6 +278,7 @@ impl LiveBar {
             music: notch.and_then(Notch::live_music),
             usage: usage.into_iter().collect(),
             system: self.system,
+            agenda: self.agenda.clone(),
             remaining: self.remaining,
         }
     }
@@ -411,6 +470,25 @@ mod tests {
             };
             bar.update_item(cx);
             assert_eq!(bar.shown.as_ref().unwrap().rows, ["CPU 42%", "MEM 50%"]);
+        });
+        prefs.menu_bar_live = "calendar".into();
+        bar.update(cx, |bar, cx| {
+            bar.set_preferences(&prefs, cx);
+            assert!(bar.shown.is_none(), "nothing on the calendar");
+            use chrono::Timelike;
+            let at = chrono::Local::now().with_hour(12).unwrap();
+            let start = at + chrono::Duration::minutes(3);
+            let event = monocode_core::inbox::workspace::CalendarEvent {
+                title: "Standup".into(),
+                start: start.to_rfc3339(),
+                end: (start + chrono::Duration::minutes(15)).to_rfc3339(),
+                ..Default::default()
+            };
+            bar.agenda = calendar::agenda(&[event], at);
+            bar.update_item(cx);
+            let shown = bar.shown.as_ref().unwrap();
+            assert!(shown.urgent, "it starts within five minutes");
+            assert!(shown.rows[0].ends_with("Standup"));
         });
         prefs.menu_bar_live = String::new();
         bar.update(cx, |bar, cx| {

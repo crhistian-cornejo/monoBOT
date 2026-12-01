@@ -5,7 +5,9 @@ mod feed;
 mod inbound;
 mod mcp;
 mod secrets;
-pub use calendar::{CalendarEvent, NewEvent};
+pub use calendar::{
+    layout_together, planned_blocks, CalendarEvent, CalendarView, NewEvent, PlannedBlock, Timed,
+};
 pub use feed::{feed_url, FeedState, STALE_MS as FEED_STALE_MS};
 pub use inbound::is_cloud;
 pub use inbound::Delivery;

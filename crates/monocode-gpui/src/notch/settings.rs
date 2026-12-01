@@ -231,6 +231,14 @@ impl Notch {
         div()
             .flex()
             .flex_col()
+            // First, as the switch for the whole notch: off closes it (and
+            // stops what it watches) until it is turned on in Settings.
+            .child(row(
+                "Show notch",
+                "Off hides it until you turn it on in Settings",
+                controls::switch("notch-shown", "Show notch", look.shown)
+                    .on_click(cx.listener(|this, _, _, cx| this.hide(cx))),
+            ))
             .child(row(
                 "Shape",
                 if cfg!(target_os = "macos") {

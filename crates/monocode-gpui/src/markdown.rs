@@ -797,12 +797,124 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
     }
 }
 
-fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-        cx.open_url(url);
-    } else if !url.starts_with('#') && (!url.contains("://") || url.starts_with("file://")) {
-        window.dispatch_action(Box::new(crate::file_editor::OpenPath(url.into())), cx);
+/// A clicked link opens with monoBOT's own viewer for what it is
+/// (`user_links::classify_link`): a page in the link viewer, a video in its
+/// player, a picture in the lightbox, a PDF in the paper reader and a path in
+/// the editor. Pictures and PDFs download off the interface thread first;
+/// when that fails the link opens as a page. "Open in Browser" in the link's
+/// menu still hands it to the system.
+pub(crate) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    use monocode_core::user_links::{LinkTarget, VideoSource, classify_link};
+    match classify_link(url) {
+        LinkTarget::Web(url) => open_page(url, cx),
+        LinkTarget::Video(video) => {
+            if !crate::monos::html::can_browse() {
+                cx.open_url(&video.url);
+                return;
+            }
+            let title = match &video.source {
+                VideoSource::YouTube { .. } => "YouTube".to_owned(),
+                VideoSource::Vimeo { .. } => "Vimeo".to_owned(),
+                VideoSource::File => link_title(&video.url),
+            };
+            let background = hex(crate::theme::background_base());
+            let (html, origin) = video.player_page(&background);
+            crate::monos::html::open_viewer(
+                crate::monos::html::Browse::Player { html, origin },
+                title,
+                video.url,
+                cx,
+            );
+        }
+        LinkTarget::Image(url) => open_download(url, false, window, cx),
+        LinkTarget::Pdf(url) => open_download(url, true, window, cx),
+        LinkTarget::File(path) => {
+            window.dispatch_action(Box::new(crate::file_editor::OpenPath(path)), cx)
+        }
+        LinkTarget::External(url) => cx.open_url(&url),
+        LinkTarget::Nothing => {}
     }
+}
+
+/// A page in the link viewer, or the system browser where there is none.
+fn open_page(url: String, cx: &mut App) {
+    if crate::monos::html::can_browse() {
+        let title = link_title(&url);
+        crate::monos::html::open_viewer(
+            crate::monos::html::Browse::Page(url.clone()),
+            title,
+            url,
+            cx,
+        );
+    } else {
+        cx.open_url(&url);
+    }
+}
+
+/// The host, or a file's name, as the viewer's title.
+fn link_title(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let name = rest
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| name.contains('.') && !rest.starts_with(name));
+    name.map_or_else(|| host.to_owned(), |name| format!("{name} · {host}"))
+}
+
+fn hex(color: gpui::Hsla) -> String {
+    let color: gpui::Rgba = color.opacity(1.).into();
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (color.r * 255.) as u8,
+        (color.g * 255.) as u8,
+        (color.b * 255.) as u8
+    )
+}
+
+/// Downloads a picture (to the temporary folder) or a PDF (to the papers
+/// cache) and shows it in the lightbox or the paper reader.
+fn open_download(url: String, pdf: bool, window: &mut Window, cx: &mut App) {
+    let source = url.clone();
+    let work = cx.background_executor().spawn(async move {
+        let folder = if pdf {
+            monocode_core::papers::cache_dir()?
+        } else {
+            std::env::temp_dir().join("monoBOT").join("links")
+        };
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let file = monocode_core::web::download_file(&source, None, &folder)?;
+        if pdf && !file.is_pdf {
+            return Err("not a PDF".to_owned());
+        }
+        Ok::<_, String>(file.path)
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let result: Result<std::path::PathBuf, String> = work.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(path) if pdf => window.dispatch_action(
+                    Box::new(crate::file_editor::OpenPaper {
+                        title: link_title(&url),
+                        path: path.to_string_lossy().into_owned(),
+                        page: 1,
+                        passage: None,
+                    }),
+                    cx,
+                ),
+                Ok(path) => window.dispatch_action(
+                    Box::new(crate::image_lightbox::Open {
+                        source: crate::image_lightbox::Source::Path(path),
+                        alt: link_title(&url).into(),
+                    }),
+                    cx,
+                ),
+                Err(_) => open_page(url, cx),
+            });
+        })
+        .detach();
 }
 
 /// Only numbered citations look up a cached PDF; ordinary links keep their
@@ -1314,5 +1426,115 @@ mod rich_wrap_tests {
             prose.size.height > px(24.),
             "long prose did not wrap: {prose:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod native_links_tests {
+    use super::*;
+    use crate::markdown_model::InlineStyle;
+    use gpui::{Context, TestAppContext};
+    use std::{cell::RefCell, rc::Rc};
+
+    /// A Captain's reply: a code span (the rich path the chat takes) and a link.
+    struct Reply(&'static str);
+    impl gpui::Render for Reply {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let runs = vec![
+                InlineRun {
+                    text: "clip".into(),
+                    style: InlineStyle {
+                        code: true,
+                        ..Default::default()
+                    },
+                },
+                InlineRun {
+                    text: "watch".into(),
+                    style: InlineStyle {
+                        link: Some(self.0.into()),
+                        ..Default::default()
+                    },
+                },
+            ];
+            div().w(px(400.)).child(rich_inline(
+                &runs,
+                "reply".into(),
+                Tone::Normal,
+                None,
+                Instant::now(),
+                0,
+                14.,
+                None,
+            ))
+        }
+    }
+
+    fn click_link(url: &'static str, cx: &mut TestAppContext) -> gpui::VisualTestContext {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, cx| cx.new(|_| Reply(url)))
+                .unwrap()
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let link = visual.debug_bounds("rich-prose-1-0").expect("the link");
+        visual.simulate_click(link.center(), Default::default());
+        visual.run_until_parked();
+        visual
+    }
+
+    fn viewer(cx: &mut gpui::VisualTestContext) -> Option<crate::monos::html::Browse> {
+        cx.update(|_, cx| {
+            cx.windows().into_iter().find_map(|window| {
+                let viewer = window.downcast::<crate::monos::html::LinkViewer>()?;
+                viewer
+                    .read_with(cx, |viewer, cx| viewer.page().read(cx).browsing().cloned())
+                    .ok()
+                    .flatten()
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn a_video_link_in_a_captain_reply_plays_in_monobot(cx: &mut TestAppContext) {
+        let mut visual = click_link("https://youtu.be/dQw4w9WgXcQ?t=5", cx);
+        if crate::monos::html::can_browse() {
+            assert_eq!(visual.opened_url(), None, "not the system browser");
+            let Some(crate::monos::html::Browse::Player { html, origin }) = viewer(&mut visual)
+            else {
+                panic!("the player opened");
+            };
+            assert_eq!(origin, "https://www.youtube-nocookie.com/");
+            assert!(html.contains("embed/dQw4w9WgXcQ"), "{html}");
+        } else {
+            assert_eq!(
+                visual.opened_url().as_deref(),
+                Some("https://youtu.be/dQw4w9WgXcQ?t=5")
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_web_link_opens_in_the_link_viewer_and_a_path_in_the_editor(cx: &mut TestAppContext) {
+        let mut visual = click_link("https://example.com/docs", cx);
+        if crate::monos::html::can_browse() {
+            assert_eq!(visual.opened_url(), None, "not the system browser");
+            assert_eq!(
+                viewer(&mut visual),
+                Some(crate::monos::html::Browse::Page(
+                    "https://example.com/docs".into()
+                ))
+            );
+        }
+        // A path goes to the editor.
+        let opened = Rc::new(RefCell::new(None));
+        let seen = opened.clone();
+        cx.update(|cx| {
+            cx.on_action(move |open: &crate::file_editor::OpenPath, _| {
+                *seen.borrow_mut() = Some(open.0.clone())
+            });
+        });
+        let _ = click_link("/work/src/main.rs:12", cx);
+        assert_eq!(opened.borrow().as_deref(), Some("/work/src/main.rs:12"));
     }
 }

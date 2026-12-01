@@ -1,9 +1,11 @@
 //! Read desktop webview preferences without modifying WebKit storage or its schema.
+mod in_flight_dock;
 mod session_defaults;
 mod webview;
 mod workspace_preferences;
 mod workspace_snapshot;
 
+pub use in_flight_dock::InFlightDock;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},

@@ -234,6 +234,431 @@ pub(crate) fn launch(
         )
         .into_any_element()
 }
+/// Which foldable cards (decision, ship) the user opened or closed, by card
+/// id. Kept in memory: a card the user never touched follows its default.
+#[derive(Default)]
+pub(crate) struct CardFolds(HashMap<String, bool>);
+impl gpui::Global for CardFolds {}
+/// Whether the card `id` is open: the user's choice, else `default`.
+pub(crate) fn card_open(id: &str, default: bool, cx: &App) -> bool {
+    cx.try_global::<CardFolds>()
+        .and_then(|folds| folds.0.get(id).copied())
+        .unwrap_or(default)
+}
+/// The reply that approves shipping a `ship` card's pull request.
+pub(crate) fn ship_approval(value: &Value) -> String {
+    format!(
+        "Approved: ship {}#{}",
+        value["repo"].as_str().unwrap_or_default(),
+        value["number"]
+    )
+}
+/// A foldable card: a header row (chevron, glyph, title and a state on the
+/// right) on the shared inset card, and `body` under it while open.
+/// A foldable card's header: its kind and id, title, glyph and the state
+/// shown on the right.
+struct Fold {
+    kind: &'static str,
+    id: String,
+    title: String,
+    glyph: &'static str,
+    state: (String, gpui::Hsla),
+    open: bool,
+}
+fn foldable(
+    fold: Fold,
+    body: impl FnOnce() -> AnyElement,
+    cx: &mut Context<crate::transcript::TranscriptView>,
+) -> AnyElement {
+    let Fold {
+        kind,
+        id,
+        title,
+        glyph,
+        state,
+        open,
+    } = fold;
+    let toggle = id.clone();
+    let selector = format!("mono-{kind}-toggle-{id}");
+    crate::theme::inset_card()
+        .debug_selector({
+            let id = id.clone();
+            move || format!("mono-{kind}-card-{id}")
+        })
+        .max_w(px(480.))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("mono-{kind}-header-{id}")))
+                .debug_selector(move || selector.clone())
+                .role(Role::Button)
+                .aria_label(title.clone())
+                .aria_expanded(open)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .hover(|s| s.bg(content(0.04)))
+                .child(
+                    icon(
+                        if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        14.,
+                    )
+                    .text_color(content(0.5)),
+                )
+                .child(icon(glyph, 16.).text_color(content(0.7)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(content(1.))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(state.1)
+                        .child(state.0),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let folds = cx.default_global::<CardFolds>();
+                    folds.0.insert(toggle.clone(), !open);
+                    cx.notify();
+                })),
+        )
+        .when(open, |d| {
+            d.child(
+                div()
+                    .px_3()
+                    .pb_3()
+                    .pt_0p5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(body()),
+            )
+        })
+        .into_any_element()
+}
+/// DecisionCard: a choice the Captain leaves to the user. Open until it is
+/// answered, then folded to its title and the pick. Picking an option sends
+/// its label back, like a suggested reply.
+fn decision(
+    value: &Value,
+    chosen: Option<&str>,
+    cx: &mut Context<crate::transcript::TranscriptView>,
+) -> AnyElement {
+    let id = value["id"].as_str().unwrap_or_default().to_string();
+    let options: Vec<(String, Option<String>)> = value["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            Some((
+                o["label"].as_str()?.to_string(),
+                o["detail"].as_str().map(str::to_owned),
+            ))
+        })
+        .collect();
+    let recommended = value["recommended"].as_str().map(str::to_owned);
+    let picked = chosen.and_then(|reply| {
+        options
+            .iter()
+            .position(|(label, _)| label.trim() == reply.trim())
+    });
+    let answered = chosen.is_some();
+    let open = card_open(&id, !answered, cx);
+    let state = match (picked, answered) {
+        (Some(ix), _) => (options[ix].0.clone(), crate::theme::success()),
+        (None, true) => ("Answered".to_string(), content(0.5)),
+        (None, false) => ("Pending".to_string(), crate::theme::warning()),
+    };
+    let context = value["context"].as_str().unwrap_or_default().to_string();
+    let card_id = id.clone();
+    let rows = options
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (label, detail))| {
+            let checked = picked == Some(ix);
+            let best = recommended.as_deref() == Some(label.as_str());
+            let answer = label.clone();
+            let fold = card_id.clone();
+            div()
+                .id(SharedString::from(format!("mono-decision-{card_id}-{ix}")))
+                .debug_selector({
+                    let id = card_id.clone();
+                    move || format!("mono-decision-option-{id}-{ix}")
+                })
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_toggled(if checked {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .flex()
+                .items_start()
+                .gap_2p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if best && !answered {
+                    accent_color().opacity(0.5)
+                } else {
+                    content(if checked { 0.2 } else { 0.1 })
+                })
+                .px(px(10.))
+                .py(px(6.))
+                .when(answered && !checked, |d| d.opacity(0.45))
+                .when(!answered, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.border_color(content(0.2)).bg(content(0.05)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            // Answered cards fold by default: drop any
+                            // fold the user set while choosing.
+                            if let Some(folds) = cx.try_global::<CardFolds>()
+                                && folds.0.contains_key(&fold)
+                            {
+                                cx.global_mut::<CardFolds>().0.remove(&fold);
+                            }
+                            cx.emit(CardAction(json!({"type":"choice","text":answer})))
+                        }))
+                })
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .when(checked, |d| {
+                            d.bg(crate::theme::success())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    icon("check", 11.).text_color(crate::theme::background_base()),
+                                )
+                        })
+                        .when(!checked, |d| d.border(px(1.5)).border_color(content(0.35))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .line_height(px(20.))
+                                        .text_color(content(1.))
+                                        .child(label),
+                                )
+                                .when(best, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector({
+                                                let id = card_id.clone();
+                                                move || format!("mono-decision-recommended-{id}")
+                                            })
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .text_size(px(10.))
+                                            .line_height(px(16.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .bg(accent_color().opacity(0.1))
+                                            .text_color(accent_color())
+                                            .child("Recommended"),
+                                    )
+                                }),
+                        )
+                        .when_some(detail, |d, detail| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(content(0.55))
+                                    .child(detail),
+                            )
+                        }),
+                )
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+    foldable(
+        Fold {
+            kind: "decision",
+            id,
+            title: value["title"].as_str().unwrap_or("Decision").to_string(),
+            glyph: "git-branch",
+            state,
+            open,
+        },
+        move || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(!context.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(content(0.7))
+                            .child(context),
+                    )
+                })
+                .children(rows)
+                .into_any_element()
+        },
+        cx,
+    )
+}
+/// ShipCard: a pull request the Captain wants to ship, with its live state
+/// and size, the Captain's summary and checks, Open PR and Approve.
+/// Approving sends "Approved: ship owner/name#n"; an approved card folds.
+fn ship(
+    value: &Value,
+    chosen: Option<&str>,
+    cx: &mut Context<crate::transcript::TranscriptView>,
+) -> AnyElement {
+    let id = value["id"].as_str().unwrap_or_default().to_string();
+    let approval = ship_approval(value);
+    let approved = chosen.is_some_and(|reply| reply.trim() == approval);
+    let open = card_open(&id, !approved, cx);
+    let pr_state = value["state"].as_str().map(|s| {
+        if value["isDraft"] == true {
+            "Draft".to_string()
+        } else {
+            let mut s = s.to_lowercase();
+            if let Some(first) = s.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            s
+        }
+    });
+    let state = if approved {
+        ("Approved".to_string(), crate::theme::success())
+    } else {
+        (
+            pr_state.clone().unwrap_or_else(|| "Ready to ship".into()),
+            content(0.55),
+        )
+    };
+    let line = format!(
+        "{} #{}{}",
+        value["repo"].as_str().unwrap_or_default(),
+        value["number"],
+        match (value["additions"].as_u64(), value["deletions"].as_u64()) {
+            (Some(a), Some(d)) => format!(" · +{a} −{d}"),
+            _ => String::new(),
+        }
+    );
+    let summary = value["summary"].as_str().unwrap_or_default().to_string();
+    let checks = value["checks"].as_str().map(str::to_owned);
+    let card = value.clone();
+    let open_pr = cx.listener(move |_, _, _, cx| cx.emit(CardAction(card.clone())));
+    let approve = (!approved).then(|| {
+        let text = approval.clone();
+        cx.listener(move |_, _, _, cx| cx.emit(CardAction(json!({"type":"choice","text":text}))))
+    });
+    let selector = id.clone();
+    foldable(
+        Fold {
+            kind: "ship",
+            id,
+            title: value["title"].as_str().unwrap_or("Ship").to_string(),
+            glyph: "git-pull-request",
+            state,
+            open,
+        },
+        move || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(content(0.5))
+                        .child(line),
+                )
+                .when(!summary.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(content(0.7))
+                            .child(summary),
+                    )
+                })
+                .when_some(checks, |d, checks| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(12.))
+                            .text_color(content(0.6))
+                            .child(icon("check-circle", 13.).text_color(content(0.5)))
+                            .child(checks),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .child(
+                            panels::button(
+                                SharedString::from(format!("mono-ship-open-{selector}")),
+                                "Open PR",
+                            )
+                            .debug_selector({
+                                let id = selector.clone();
+                                move || format!("mono-ship-open-{id}")
+                            })
+                            .bg(content(0.08))
+                            .on_click(open_pr),
+                        )
+                        .when_some(approve, |d, approve| {
+                            d.child(
+                                panels::button(
+                                    SharedString::from(format!("mono-ship-approve-{selector}")),
+                                    "Approve",
+                                )
+                                .debug_selector({
+                                    let id = selector.clone();
+                                    move || format!("mono-ship-approve-{id}")
+                                })
+                                .bg(accent_color().opacity(0.15))
+                                .text_color(accent_color())
+                                .on_click(approve),
+                            )
+                        }),
+                )
+                .into_any_element()
+        },
+        cx,
+    )
+}
 /// `chosen` is the reply sent after the card, if any, which answers it.
 pub(crate) fn render(
     value: &Value,
@@ -244,6 +669,8 @@ pub(crate) fn render(
     match kind {
         "document" => return artifact(value, cx),
         "choices" => return choices(value, chosen, cx),
+        "decision" => return decision(value, chosen, cx),
+        "ship" => return ship(value, chosen, cx),
         "images" => return super::images::render(value, cx),
         "mail" => return super::mail_card::render(value, cx),
         "session" => {
@@ -284,11 +711,7 @@ pub(crate) fn render(
         "habit" => "clock",
         _ => "file",
     };
-    div()
-        .rounded_lg()
-        .border_1()
-        .border_color(content(0.12))
-        .bg(content(0.035))
+    crate::theme::inset_card()
         .p_3()
         .max_w(px(480.))
         .flex()
@@ -429,6 +852,7 @@ pub(crate) fn launch_views(
 }
 impl Monos {
     pub(super) fn refresh_cards(&mut self, cx: &mut Context<Self>) {
+        self.refresh_captain_needs(cx);
         let Some(mono) = self.current().cloned() else {
             return;
         };
@@ -485,7 +909,7 @@ impl Monos {
                     value["kind"] = json!(document.kind);
                     value["summary"] = json!(document.summary);
                 }
-            } else if value["type"] == "pr" {
+            } else if value["type"] == "pr" || value["type"] == "ship" {
                 if self
                     .card_refresh
                     .get(&id)
@@ -503,7 +927,13 @@ impl Monos {
                     .spawn(async move { mono::cards::pull_request(&cwd, repo.as_deref(), number) });
                 cx.spawn(async move |_, cx| {
                     if let Ok(metadata) = work.await {
+                        // A ship card keeps the Captain's title and link.
+                        let ship = value["type"] == "ship";
                         for key in ["title", "state", "url", "isDraft", "additions", "deletions"] {
+                            if ship && (key == "title" || (key == "url" && value[key].is_string()))
+                            {
+                                continue;
+                            }
                             value[key] = metadata[key].clone();
                         }
                         let _ = view.update(cx, |v, cx| v.mono_patch_card(index, &id, value, cx));
@@ -524,6 +954,23 @@ impl Monos {
         } else if let Some(mono) = self.roster.get_mut(mono) {
             mono.pending_reports.push(format!("mono-card:{value}"));
         }
+    }
+
+    /// A card's link opens like a link in the chat: in monoBOT's own viewer.
+    fn open_card_link(&self, url: String, cx: &mut Context<Self>) {
+        let Some(handle) = self.parent_window else {
+            cx.open_url(&url);
+            return;
+        };
+        cx.defer(move |cx| {
+            let link = url.clone();
+            let opened = handle.update(cx, |_, window, cx| {
+                crate::markdown::open_link(&link, window, cx)
+            });
+            if opened.is_err() {
+                cx.open_url(&url);
+            }
+        });
     }
 
     pub(super) fn card_action(&mut self, mono: &str, value: &Value, cx: &mut Context<Self>) {
@@ -608,16 +1055,21 @@ impl Monos {
                     Err(e) => self.error = Some(e),
                 }
             }
-            "pr" => {
-                if let Some(url) = value["url"]
+            "pr" | "ship" => {
+                let url = if let Some(url) = value["url"]
                     .as_str()
                     .filter(|s| s.starts_with("https://github.com/"))
                 {
-                    cx.open_url(url);
+                    Some(url.to_owned())
                 } else if let (Some(repo), Some(number)) =
                     (value["repo"].as_str(), value["number"].as_u64())
                 {
-                    cx.open_url(&format!("https://github.com/{repo}/pull/{number}"));
+                    Some(format!("https://github.com/{repo}/pull/{number}"))
+                } else {
+                    None
+                };
+                if let Some(url) = url {
+                    self.open_card_link(url, cx);
                 }
             }
             _ => (),

@@ -1348,7 +1348,7 @@ fn pr_row(pr: &BranchPr, group: PrGroup) -> AnyElement {
                     .child(div().min_w_0().truncate().child(pr.head_ref_name.clone())),
             ),
     )
-    .on_click(move |_, _, cx| cx.open_url(&url))
+    .on_click(move |_, window, cx| crate::markdown::open_link(&url, window, cx))
     .into_any_element()
 }
 

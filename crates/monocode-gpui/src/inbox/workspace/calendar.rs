@@ -1,5 +1,5 @@
-//! The Agenda as a calendar: a month or a week laid out by day, the chosen day's events below
-//! it, and the panel that follows a calendar by its private iCal address (Google Calendar's
+//! The Agenda as a calendar: a month laid out by day, or a day or a week as a time grid
+//! (`time_grid`), the chosen day's events below it, and the panel that follows a calendar by its private iCal address (Google Calendar's
 //! «Secret address in iCal format»), kept in the system's store of secrets and read only.
 use super::view::{alert, hint, labelled, primary, text_button, tool};
 use super::*;
@@ -67,7 +67,7 @@ fn chip(entry: &Entry) -> Div {
 }
 
 impl Workspace {
-    /// ‹ Today › and the span's title, with Week and Month.
+    /// ‹ Today › and the span's title, the habits layer's switch, with Day, Week and Month.
     fn calendar_bar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -97,12 +97,59 @@ impl Workspace {
                     .child(span_title(self.span, self.anchor)),
             )
             .when(self.loading, |d| d.child(hint("Loading…")))
+            .when(self.span != Span::Month, |d| {
+                let on = self.show_habits;
+                d.child(
+                    div()
+                        .id("agenda-habits")
+                        .debug_selector(|| "agenda-habits".into())
+                        .role(Role::Switch)
+                        .aria_label("Show Captains' habits")
+                        .aria_toggled(if on {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .mr(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .text_color(content(if on { 0.9 } else { 0.5 }))
+                        .when(on, |d| d.bg(content(0.08)))
+                        .hover(|s| s.bg(content(0.06)))
+                        .tooltip(chrome_tip(
+                            if on {
+                                "Hide the Captains' habits"
+                            } else {
+                                "Show when the Captains' habits run"
+                            }
+                            .to_owned(),
+                            None,
+                        ))
+                        .child(icon("clock", 12.).text_color(if on {
+                            accent_color()
+                        } else {
+                            content(0.5)
+                        }))
+                        .child("Habits")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_habits(cx))),
+                )
+            })
             .child(
                 div()
                     .id("agenda-span")
                     .role(Role::TabList)
                     .flex()
                     .gap(px(2.))
+                    .child(
+                        segment("agenda-span-day", "Day", self.span == Span::Day)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_span(Span::Day, cx))),
+                    )
                     .child(
                         segment("agenda-span-week", "Week", self.span == Span::Week)
                             .on_click(cx.listener(|this, _, _, cx| this.set_span(Span::Week, cx))),
@@ -114,7 +161,7 @@ impl Workspace {
             )
     }
 
-    /// The span's days in a grid: seven columns, a row per week.
+    /// The month's days in a grid: seven columns, a row per week.
     fn calendar_grid(&self, days: &[Day], cx: &mut Context<Self>) -> Stateful<Div> {
         let today = Local::now().date_naive();
         let shown = grid_days(self.span, self.anchor);
@@ -380,9 +427,11 @@ impl Workspace {
         if self.form_open {
             column = column.child(self.event_form(window, cx));
         }
-        column = column
-            .child(self.calendar_grid(&days, cx))
-            .child(self.day_list(&days, cx));
+        column = match self.span {
+            Span::Month => column.child(self.calendar_grid(&days, cx)),
+            Span::Day | Span::Week => column.child(self.time_grid(cx)),
+        }
+        .child(self.day_list(&days, cx));
         div()
             .id("agenda-scroll")
             .size_full()

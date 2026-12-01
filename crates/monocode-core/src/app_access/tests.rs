@@ -213,6 +213,17 @@ fn conversation_pages_read_a_long_message_through_char_offsets() {
 }
 
 #[test]
+fn chat_card_accepts_decision_and_ship_fields() {
+    let decision = json!({"type":"decision","id":"db","title":"Pick","context":"C","options":[{"label":"A"},{"label":"B"}],"recommended":"A"});
+    assert!(crate::mono::api::validate("chat.card", &decision).is_ok());
+    let ship = json!({"type":"ship","id":"s","title":"T","repo":"o/r","number":1,"url":"https://github.com/o/r/pull/1","summary":"S","checks":"1/1 passing"});
+    assert!(crate::mono::api::validate("chat.card", &ship).is_ok());
+    assert!(
+        crate::mono::api::validate("chat.card", &json!({"type":"ship","command":"x"})).is_err()
+    );
+}
+
+#[test]
 fn operator_notes_support_desktop_ids_partial_updates_empty_bodies_and_pagination() {
     let store = Store::open_monocode(Path::new(":memory:")).unwrap();
     let caller = store.create("codex", "/project").unwrap();

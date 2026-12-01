@@ -15,6 +15,7 @@ pub mod folders;
 pub mod groups;
 pub mod habits;
 pub mod heartbeat;
+pub mod in_flight;
 pub mod memory;
 pub mod news;
 pub mod outcomes;

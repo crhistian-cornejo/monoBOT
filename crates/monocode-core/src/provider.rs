@@ -1656,12 +1656,11 @@ fn run_operation(
             }
             let mut system = Vec::new();
             if let Some(server) = delegate_server {
-                servers.insert(
-                    crate::orchestration::delegate::MCP_SERVER.into(),
-                    server,
-                );
+                servers.insert(crate::orchestration::delegate::MCP_SERVER.into(), server);
                 allowed.push(crate::orchestration::delegate::CLAUDE_ALLOWED_TOOLS);
-                system.push(crate::orchestration::delegate::instructions(true, None, true));
+                system.push(crate::orchestration::delegate::instructions(
+                    true, None, true,
+                ));
             }
             if let Some(mono) = settings.mono.as_ref().filter(|_| !settings.text_only) {
                 system.push(crate::mono::instructions(&mono.mono, &mono.executable));
@@ -1991,8 +1990,8 @@ fn run_operation(
                                 && (reply_id.is_some()
                                     && reply_id == protocol.interrupt_id.as_deref()
                                     || terminal);
-                            let claude_end = protocol.request.kind == Kind::Claude
-                                && claude_turn_result(&value);
+                            let claude_end =
+                                protocol.request.kind == Kind::Claude && claude_turn_result(&value);
                             if codex_ack || claude_end {
                                 stop_confirmed = value.get("error").is_none_or(Value::is_null);
                                 if terminal || claude_end {

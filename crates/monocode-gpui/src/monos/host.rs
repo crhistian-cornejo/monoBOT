@@ -654,7 +654,10 @@ impl Monos {
                         return;
                     }
                 };
-                card["id"] = json!(mono::new_id());
+                // Keep a Captain-given id so it can refer back to the card.
+                if card["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+                    card["id"] = json!(mono::new_id());
+                }
                 if card["type"] == "session" {
                     let session = card["sessionId"].as_i64().unwrap();
                     let view = self

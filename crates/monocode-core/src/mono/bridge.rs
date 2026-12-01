@@ -49,6 +49,8 @@ system.volume {level:0-100}; clipboard.read {}; clipboard.write {text}; keys.typ
 Ask the user before typing, quitting an app or reading the clipboard unless they asked for it; never type passwords or codes.
 images.generate {prompt,count?,aspect?,style?,source?}: pictures through Gemini's Nano Banana; style is a preset look id; frames show in your chat at once and the pictures replace them
 chat.card {type:"pr",repo?,number,note?} / {type:"session",sessionId,note?} / {type:"choices",options:[text]} / {type:"habit",name,instructions,schedule}
+chat.card {type:"decision",id?,title,context,options:[{label,detail?}],recommended?}: a choice that matters, 2–4 options; recommended is one option's label. The user's pick comes back as that label
+chat.card {type:"ship",id?,title,repo:"owner/name",number|url,summary,checks?}: a pull request you want to ship; checks is one line such as "12/12 passing". The user's approval comes back as "Approved: ship owner/name#number"
 mail.list {view?,query?,unread?,limit?}: the user's email from the accounts they connected in the Inbox's Email tab: id, sender, subject, date, unread, a preview
 mail.read {id,maxChars?}: one message's text and the names of its attachments
 mail.draft {id,text}: saves a reply to the sender as a draft on their mail server. You never send: tell the user to review and send it from the Email tab

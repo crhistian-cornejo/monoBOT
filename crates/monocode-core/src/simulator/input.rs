@@ -394,9 +394,8 @@ fn start(udid: &str, key: &str) -> Result<Runner, String> {
 /// In-memory cache of live runners per device UDID so taps/swipes/keys avoid
 /// reading `devices/<udid>.json` from disk on every single interaction.
 fn runner_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Runner>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Runner>>,
-    > = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Runner>>> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 

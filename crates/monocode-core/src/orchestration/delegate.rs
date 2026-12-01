@@ -419,7 +419,11 @@ fn derive_title(task: &str, role: Role) -> String {
     }
 }
 
-fn reject_unknown(object: &serde_json::Map<String, Value>, allowed: &[&str], name: &str) -> Result<(), String> {
+fn reject_unknown(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    name: &str,
+) -> Result<(), String> {
     let unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
@@ -479,7 +483,9 @@ pub fn parse_start_request(input: &Value) -> Result<StartRequest, String> {
             if trimmed.is_empty() {
                 derive_title(task, role)
             } else if trimmed.chars().count() > MAX_TITLE_CHARS {
-                return Err(format!("title must be at most {MAX_TITLE_CHARS} characters"));
+                return Err(format!(
+                    "title must be at most {MAX_TITLE_CHARS} characters"
+                ));
             } else {
                 trimmed.to_owned()
             }
@@ -564,9 +570,7 @@ fn parse_target(value: Option<&Value>) -> Result<Target, String> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(Target::default());
     };
-    let object = value
-        .as_object()
-        .ok_or("target must be a JSON object")?;
+    let object = value.as_object().ok_or("target must be a JSON object")?;
     reject_unknown(
         object,
         &["provider", "harness", "model", "effort", "options"],
@@ -595,7 +599,11 @@ fn parse_target(value: Option<&Value>) -> Result<Target, String> {
                 Value::String(s) => s.clone(),
                 Value::Bool(b) => b.to_string(),
                 Value::Number(n) => n.to_string(),
-                _ => return Err(format!("target.options.{k} must be a string, boolean or number")),
+                _ => {
+                    return Err(format!(
+                        "target.options.{k} must be a string, boolean or number"
+                    ))
+                }
             };
             options.insert(k.clone(), val);
         }
@@ -606,7 +614,9 @@ fn parse_target(value: Option<&Value>) -> Result<Target, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        options.entry("effort".into()).or_insert_with(|| effort.to_owned());
+        options
+            .entry("effort".into())
+            .or_insert_with(|| effort.to_owned());
     }
     Ok(Target {
         provider,
@@ -701,7 +711,10 @@ pub fn capabilities_catalog(
         .collect();
     let harnesses = jobs
         .into_iter()
-        .map(|j| j.join().map_err(|_| "Capability discovery failed".to_owned()))
+        .map(|j| {
+            j.join()
+                .map_err(|_| "Capability discovery failed".to_owned())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(filter_capabilities(
         json!({
@@ -719,10 +732,7 @@ pub fn filter_capabilities(mut catalog: Value, search: Option<&str>) -> Value {
         return catalog;
     };
     let needle = query.to_ascii_lowercase();
-    if let Some(harnesses) = catalog
-        .get_mut("harnesses")
-        .and_then(Value::as_array_mut)
-    {
+    if let Some(harnesses) = catalog.get_mut("harnesses").and_then(Value::as_array_mut) {
         for harness in harnesses.iter_mut() {
             let provider_match = harness["id"]
                 .as_str()
@@ -864,10 +874,7 @@ pub fn acp_server(environment: &HashMap<String, String>) -> Option<Value> {
 
 /// Codex `-c mcp_servers.monocode_delegate.*` overrides, pre-approved so Codex
 /// auto-review never spends an extra model round-trip per delegation call.
-pub fn configure_codex(
-    command: &mut std::process::Command,
-    environment: &HashMap<String, String>,
-) {
+pub fn configure_codex(command: &mut std::process::Command, environment: &HashMap<String, String>) {
     if let Some(server) = mcp_server(environment) {
         crate::mono::bridge::configure_codex_mcp(command, MCP_SERVER, &server, &ENV_KEYS);
     }
@@ -1045,7 +1052,8 @@ mod tests {
 
     #[test]
     fn parses_minimal_and_full_delegate_requests_with_t3_defaults() {
-        let minimal = parse_start_request(&json!({"task": "Audit auth.rs for edge cases"})).unwrap();
+        let minimal =
+            parse_start_request(&json!({"task": "Audit auth.rs for edge cases"})).unwrap();
         assert_eq!(minimal.isolation, Isolation::Shared);
         assert_eq!(minimal.mode, Mode::Async);
         assert_eq!(minimal.role, Role::General);
@@ -1077,8 +1085,14 @@ mod tests {
         assert_eq!(full.runtime_mode.as_deref(), Some("auto-accept-edits"));
         assert_eq!(full.target.provider.as_deref(), Some("codex"));
         assert_eq!(full.target.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(full.target.options.get("effort").map(String::as_str), Some("high"));
-        assert_eq!(full.target.options.get("fast").map(String::as_str), Some("true"));
+        assert_eq!(
+            full.target.options.get("effort").map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            full.target.options.get("fast").map(String::as_str),
+            Some("true")
+        );
         assert_eq!(full.client_request_id.as_deref(), Some("req-123"));
     }
 
@@ -1112,8 +1126,14 @@ mod tests {
         });
         let filtered = filter_capabilities(catalog.clone(), Some("sonnet"));
         assert_eq!(filtered["harnesses"].as_array().unwrap().len(), 1);
-        assert_eq!(filtered["harnesses"][0]["models"].as_array().unwrap().len(), 1);
-        assert_eq!(filtered["harnesses"][0]["models"][0]["id"], "claude-sonnet-4-6");
+        assert_eq!(
+            filtered["harnesses"][0]["models"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            filtered["harnesses"][0]["models"][0]["id"],
+            "claude-sonnet-4-6"
+        );
 
         let by_provider = filter_capabilities(catalog, Some("codex"));
         assert_eq!(by_provider["harnesses"].as_array().unwrap().len(), 1);
@@ -1124,7 +1144,10 @@ mod tests {
     fn mcp_adapters_and_protocol_handshake_cover_claude_codex_and_acp() {
         let mut env = HashMap::new();
         assert!(mcp_server(&env).is_none());
-        env.insert(crate::mono::bridge::ENDPOINT_VAR.into(), "127.0.0.1:4321".into());
+        env.insert(
+            crate::mono::bridge::ENDPOINT_VAR.into(),
+            "127.0.0.1:4321".into(),
+        );
         env.insert("MONOCODE_APP_TOKEN".into(), "tok".into());
         env.insert("MONOCODE_APP_SESSION".into(), "42".into());
         env.insert(EXECUTABLE_VAR.into(), "/app/monocode-gpui".into());
@@ -1144,13 +1167,17 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.iter().any(|a| a.contains("mcp_servers.monocode_delegate.command=")));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("mcp_servers.monocode_delegate.command=")));
         assert!(
             args.iter()
-                .any(|a| a == r#"mcp_servers.monocode_delegate.default_tools_approval_mode="approve""#)
+                .any(|a| a
+                    == r#"mcp_servers.monocode_delegate.default_tools_approval_mode="approve""#)
         );
 
-        let init = mcp_response(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        let init = mcp_response(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], MCP_SERVER);
         let list = mcp_response(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = list["result"]["tools"]
@@ -1186,13 +1213,16 @@ mod tests {
         assert_eq!(strip_status_prefix("Ready\nFound 1 bug."), "Found 1 bug.");
         assert_eq!(parse_optional_task_id(&json!({})).unwrap(), None);
         assert_eq!(
-            parse_optional_task_id(&json!({"taskId": "del-7"})).unwrap().as_deref(),
+            parse_optional_task_id(&json!({"taskId": "del-7"}))
+                .unwrap()
+                .as_deref(),
             Some("del-7")
         );
         assert!(parse_optional_task_id(&json!({"extra": 1})).is_err());
 
         // Initialize does not duplicate standing instructions already in system prompt.
-        let init = mcp_response(json!({"jsonrpc":"2.0","id":9,"method":"initialize","params":{}})).unwrap();
+        let init = mcp_response(json!({"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}))
+            .unwrap();
         assert!(init["result"].get("instructions").is_none());
         assert!(instructions(true, None, true).contains("ToolSearch"));
         assert!(!instructions(true, None, false).contains("ToolSearch"));

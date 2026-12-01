@@ -181,9 +181,9 @@ impl TranscriptView {
                 }
             }))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.hide_work_item_card(cx);
-                cx.open_url(&open_url);
+                crate::markdown::open_link(&open_url, window, cx);
             }))
             .into_any_element()
     }

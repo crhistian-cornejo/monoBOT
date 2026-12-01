@@ -1,4 +1,5 @@
-//! AgentMarkdown's file-link actions, with browser actions for web links.
+//! AgentMarkdown's file-link actions, and for web links opening in monoBOT's
+//! own viewer (what a click does) or in the system browser.
 use super::*;
 use crate::popover::{Menu, MenuAction, MenuEvent, MenuItem, menu_popover};
 use gpui::{AnyElement, Entity, Point, Subscription};
@@ -51,10 +52,25 @@ impl Target {
     }
     fn items(&self) -> Vec<MenuItem> {
         match self {
-            Self::Web(_) => vec![
-                MenuAction::new("open-web", "Open Link").into(),
-                MenuAction::new("copy-link", "Copy Link Address").into(),
-            ],
+            Self::Web(url) => {
+                let mut items = Vec::new();
+                if crate::monos::html::can_browse() && is_http(url) {
+                    items.push(MenuAction::new("open-monocode", "Open in monoBOT").into());
+                }
+                items.push(
+                    MenuAction::new(
+                        "open-web",
+                        if is_http(url) {
+                            "Open in Browser"
+                        } else {
+                            "Open Link"
+                        },
+                    )
+                    .into(),
+                );
+                items.push(MenuAction::new("copy-link", "Copy Link Address").into());
+                items
+            }
             Self::File { base, .. } => {
                 let reveal = if cfg!(target_os = "macos") {
                     "Reveal in Finder"
@@ -77,6 +93,10 @@ impl Target {
             }
         }
     }
+}
+fn is_http(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
 }
 impl TranscriptView {
     pub(super) fn open_link_menu(
@@ -150,6 +170,7 @@ impl TranscriptView {
     ) {
         match (action, target) {
             ("open-web", Target::Web(url)) => cx.open_url(url),
+            ("open-monocode", Target::Web(url)) => markdown::open_link(url, window, cx),
             ("copy-link", Target::Web(url)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
             }
