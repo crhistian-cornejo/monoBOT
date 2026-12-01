@@ -373,3 +373,27 @@ fn a_runner_build_is_named_by_its_sources_and_xcode() {
     assert_ne!(a, input::build_key("Xcode 27.3\nBuild version 27C1"));
     assert_eq!(a.len(), 16);
 }
+
+#[test]
+fn shutdown_treats_already_shutdown_as_ok_and_reports_other_errors() {
+    assert!(check_shutdown(Output {
+        code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+    .is_ok());
+    assert!(check_shutdown(Output {
+        code: Some(149),
+        stdout: String::new(),
+        stderr: "Unable to shutdown device in current state: Shutdown\n".into(),
+    })
+    .is_ok());
+    let err = check_shutdown(Output {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: "Invalid device: NOPE\n".into(),
+    })
+    .unwrap_err();
+    assert!(err.contains("simctl shutdown failed"));
+    assert!(err.contains("Invalid device: NOPE"));
+}

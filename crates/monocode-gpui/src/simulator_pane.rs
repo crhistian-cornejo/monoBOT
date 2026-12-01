@@ -108,6 +108,7 @@ enum Status {
     NoDevice,
     Booting,
     BootFailed(String),
+    ShuttingDown,
     /// The first frame of a session builds and starts the runner.
     Starting,
     Live,
@@ -254,6 +255,7 @@ pub(crate) struct SimulatorPane {
     selected_device: Option<String>,
     preferred_device: Option<String>,
     boot_simulator: fn(Option<&str>, bool) -> Result<Device, String>,
+    shutdown_simulator: fn(&str) -> Result<(), String>,
     /// The fallback's newest frame.
     frame: Option<Arc<RenderImage>>,
     /// The screen's size in points, portrait.
@@ -414,6 +416,7 @@ impl SimulatorPane {
             selected_device: None,
             preferred_device: None,
             boot_simulator: simulator::boot,
+            shutdown_simulator: simulator::shutdown,
             frame: None,
             points: (0., 0.),
             status: Status::Looking,
@@ -462,7 +465,10 @@ impl SimulatorPane {
         }
         self.shown = shown;
         if shown {
-            if !matches!(self.status, Status::Booting | Status::BootFailed(_)) {
+            if !matches!(
+                self.status,
+                Status::Booting | Status::BootFailed(_) | Status::ShuttingDown
+            ) {
                 self.start(cx);
             }
         } else {
@@ -762,6 +768,65 @@ impl SimulatorPane {
                 })
                 .detach();
         }
+    }
+
+    /// Shuts down the active simulator device to free RAM and CPU, stopping
+    /// its live feed, streams, drawers and runner.
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.device.clone() else {
+            return;
+        };
+        if matches!(self.status, Status::ShuttingDown) {
+            return;
+        }
+        if let Some(recording) = self.recording.take() {
+            self.recording_tick = None;
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = recording.stop();
+                })
+                .detach();
+        }
+        self.stop_feed(cx);
+        self.frames = None;
+        self.history_poll = None;
+        self.log_stream = None;
+        self.log_task = None;
+        self.inspector = None;
+        self.drawer = Drawer::None;
+        self.replaying = None;
+        if let Some(frame) = self.frame.take() {
+            cx.drop_image(frame, None);
+        }
+        self.source = Source::None;
+        self.device = None;
+        self.selected_device = Some(device.udid.clone());
+        self.preferred_device = None;
+        self.status = Status::ShuttingDown;
+        cx.notify();
+
+        let udid = device.udid;
+        let shutdown = self.shutdown_simulator;
+        let work = cx
+            .background_executor()
+            .spawn(async move { shutdown(&udid) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if this.shown {
+                            this.start(cx);
+                        } else {
+                            this.status = Status::NoDevice;
+                        }
+                    }
+                    Err(error) => this.status = Status::Failed(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Runs `work` on the device off the interface thread; `done` gets the
@@ -1318,6 +1383,7 @@ impl SimulatorPane {
         match &self.status {
             Status::Looking => busy("Looking for a simulator…"),
             Status::Booting => busy("Booting the simulator…"),
+            Status::ShuttingDown => busy("Shutting down the simulator…"),
             Status::Starting => busy(
                 "Starting monoBOT's test runner on the device. The first time builds it, which takes about a minute.",
             ),
@@ -1349,45 +1415,81 @@ impl SimulatorPane {
                     d.on_click(cx.listener(move |this, _, _, cx| this.toggle_drawer(drawer, cx)))
                 })
         };
+        let shutdown = {
+            let group: SharedString = "simulator-shutdown-group".into();
+            div()
+                .id("simulator-shutdown")
+                .debug_selector(|| "simulator-shutdown".into())
+                .role(Role::Button)
+                .aria_label("Shut down simulator")
+                .tooltip(chrome_tip("Shut down simulator", None))
+                .group(group.clone())
+                .size(px(20.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .when(!live, |d| d.opacity(0.4))
+                .when(live, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(danger().opacity(0.14)))
+                        .on_click(cx.listener(|this, _, _, cx| this.shutdown(cx)))
+                })
+                .child(
+                    icon("power", 14.)
+                        .text_color(content(0.55))
+                        .when(live, |i| i.group_hover(group, |s| s.text_color(danger()))),
+                )
+        };
         pane_header("simulator-header", "Simulator")
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .when(
-                matches!(self.status, Status::Failed(_)) && self.frame.is_some(),
-                |d| {
-                    d.child(
-                        icon_action("simulator-retry", "Reconnect", "refresh-cw", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-                    )
-                },
-            )
-            .child(drawer_button(
-                "simulator-inspect",
-                "Inspect",
-                "pipette",
-                Drawer::Inspector,
-            ))
-            .child(drawer_button(
-                "simulator-history",
-                "Actions",
-                "clock",
-                Drawer::History,
-            ))
-            .child(drawer_button(
-                "simulator-logs",
-                "Logs",
-                "terminal",
-                Drawer::Logs,
-            ))
             .child(
-                icon_action(
-                    "simulator-open",
-                    "Open in Simulator.app",
-                    "external-link",
-                    live,
-                )
-                .when(live, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| this.open_in_simulator_app(cx)))
-                }),
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(
+                        matches!(self.status, Status::Failed(_)) && self.frame.is_some(),
+                        |d| {
+                            d.child(
+                                icon_action("simulator-retry", "Reconnect", "refresh-cw", true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                            )
+                        },
+                    )
+                    .child(drawer_button(
+                        "simulator-inspect",
+                        "Inspect",
+                        "pipette",
+                        Drawer::Inspector,
+                    ))
+                    .child(drawer_button(
+                        "simulator-history",
+                        "Actions",
+                        "clock",
+                        Drawer::History,
+                    ))
+                    .child(drawer_button(
+                        "simulator-logs",
+                        "Logs",
+                        "terminal",
+                        Drawer::Logs,
+                    ))
+                    .child(
+                        icon_action(
+                            "simulator-open",
+                            "Open in Simulator.app",
+                            "external-link",
+                            live,
+                        )
+                        .when(live, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.open_in_simulator_app(cx)))
+                        }),
+                    )
+                    .child(div().w_px().h(px(12.)).mx_0p5().bg(content(0.1)))
+                    .child(shutdown),
             )
             .into_any_element()
     }
@@ -2184,6 +2286,7 @@ impl SimulatorPane {
                                 false,
                                 false,
                             )
+                            .debug_selector(|| "simulator-refresh-devices".into())
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                         )
                     },

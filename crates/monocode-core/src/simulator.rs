@@ -331,6 +331,27 @@ pub fn boot(wanted: Option<&str>, open_app: bool) -> Result<Device, String> {
     Ok(device)
 }
 
+/// Interprets `simctl shutdown`'s exit status: an already-shut-down device is
+/// treated as success.
+pub(crate) fn check_shutdown(out: Output) -> Result<(), String> {
+    if out.code == Some(0) || out.stderr.contains("current state: Shutdown") {
+        return Ok(());
+    }
+    out.ok("simctl shutdown").map(|_| ())
+}
+
+/// Shuts down a simulator device (a shut-down one stays as it is), stopping
+/// its test runner first so the device's memory and processes are released.
+pub fn shutdown(udid: &str) -> Result<(), String> {
+    input::stop(udid);
+    let out = run(
+        XCRUN,
+        &["simctl", "shutdown", udid],
+        Duration::from_secs(60),
+    )?;
+    check_shutdown(out)
+}
+
 /// Shows the device in Xcode's Simulator app.
 pub fn open_simulator_app(udid: &str) -> Result<(), String> {
     run(

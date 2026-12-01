@@ -423,6 +423,20 @@ fn forget_cached_runner(udid: &str) {
     }
 }
 
+/// Tells any running XCUITest runner for `udid` to exit and drops its saved
+/// state, without spawning `xcodebuild` or failing if none is running.
+pub(crate) fn stop(udid: &str) {
+    let runner = runner_cache()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(udid))
+        .or_else(|| Runner::saved(udid));
+    if let Some(runner) = runner {
+        let _ = runner.call("stop", &json!({}), Duration::from_secs(2));
+    }
+    let _ = std::fs::remove_file(Runner::state_path(udid));
+}
+
 /// Pre-warm the XCUITest runner on a booted device so the user's first click
 /// or swipe in the Simulator pane lands immediately instead of waiting for
 /// `xcodebuild test-without-building`.

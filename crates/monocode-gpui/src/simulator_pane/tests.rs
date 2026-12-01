@@ -116,6 +116,62 @@ fn a_selected_simulator_can_be_retried_after_a_boot_failure(cx: &mut TestAppCont
         .unwrap();
 }
 
+#[gpui::test]
+fn clicking_shutdown_stops_the_device_and_selects_it_for_reboot(cx: &mut TestAppContext) {
+    let (window, mut visual, _) = pane(cx);
+    window
+        .update(&mut visual, |pane, _, cx| {
+            pane.drawer = Drawer::Logs;
+            pane.preferred_device = Some(UDID.into());
+            pane.shutdown_simulator = |udid| {
+                assert_eq!(udid, UDID);
+                Ok(())
+            };
+            cx.notify();
+        })
+        .unwrap();
+    click(&mut visual, "simulator-shutdown");
+    window
+        .update(&mut visual, |pane, _, _| {
+            assert_eq!(pane.status, Status::NoDevice);
+            assert!(pane.device.is_none());
+            assert!(pane.frame.is_none());
+            assert_eq!(pane.source, Source::None);
+            assert_eq!(pane.drawer, Drawer::None);
+            assert_eq!(pane.selected_device.as_deref(), Some(UDID));
+            assert!(pane.preferred_device.is_none());
+            // Disabled once shut down: clicking again must not invoke shutdown.
+            pane.shutdown_simulator = |_| panic!("shutdown should be disabled with no device");
+        })
+        .unwrap();
+    click(&mut visual, "simulator-shutdown");
+}
+
+#[gpui::test]
+fn a_failed_shutdown_shows_the_error_for_recovery(cx: &mut TestAppContext) {
+    let (window, mut visual, _) = pane(cx);
+    window
+        .update(&mut visual, |pane, _, cx| {
+            pane.shutdown_simulator = |udid| {
+                assert_eq!(udid, UDID);
+                Err("Could not shut down the device.".into())
+            };
+            cx.notify();
+        })
+        .unwrap();
+    click(&mut visual, "simulator-shutdown");
+    window
+        .update(&mut visual, |pane, _, _| {
+            assert_eq!(
+                pane.status,
+                Status::Failed("Could not shut down the device.".into())
+            );
+            assert!(pane.device.is_none());
+        })
+        .unwrap();
+    assert!(visual.debug_bounds("simulator-refresh-devices").is_some());
+}
+
 /// Where the device point `at` is drawn.
 fn on_screen(
     window: WindowHandle<SimulatorPane>,

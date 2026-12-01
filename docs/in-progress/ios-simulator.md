@@ -248,7 +248,11 @@ Con **iOS Simulator** activado en Ajustes › MCP, abre el panel derecho de
 un proyecto iOS o Swift (ver abajo) en la vista **Focused** (⌘⇧B). La pestaña **Simulator** tiene
 un icono de teléfono. Si no hay un dispositivo arrancado, elige uno de la
 lista y pulsa **Boot simulator**. Si el arranque falla, puedes reintentarlo o
-actualizar la lista sin cerrar la pestaña.
+actualizar la lista sin cerrar la pestaña. Cuando el simulador está arrancado,
+el botón de apagado (**Shut down simulator**, icono de encendido en la cabecera)
+detiene el runner, cierra la vista en vivo y ejecuta `simctl shutdown <udid>`
+para liberar RAM y CPU, dejando el dispositivo preseleccionado por si quieres
+volver a arrancarlo.
 
 - **Core** (`simulator/native.rs`): carga `CoreSimulator` y `SimulatorKit` del
   Xcode activo con `dlopen`, busca el `SimDevice` por UDID, recorre sus
