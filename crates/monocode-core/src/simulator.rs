@@ -8,6 +8,7 @@
 //! Everything here blocks. It runs in the MCP server process the agent CLI
 //! starts, never on the app's interface thread.
 
+pub mod android_video;
 mod build;
 pub mod controls;
 pub mod history;

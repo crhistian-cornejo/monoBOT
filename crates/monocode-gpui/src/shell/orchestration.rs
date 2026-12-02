@@ -2481,22 +2481,11 @@ impl Shell {
         if !panel.read(cx).swarm_tab() {
             return;
         }
-        if self.workspace.classic_layout {
-            if self.session_sidebar_available(cx) {
-                self.classic_sidebar_tab = classic_sidebar::ClassicSidebarTab::Swarm;
-                self.sidebar_auto_hidden = false;
-                self.set_sidebar_visible(true, cx);
-                self.sync_right_panel(cx);
-                self.notify_sidebar(cx);
-                self.projects_frame.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            }
-            return;
+        // The board stays with the chat. The IDE does not open an Agents or
+        // Swarm page over the editor.
+        if !self.workspace.classic_layout {
+            self.set_right_panel_open(true, window, cx);
         }
-        self.set_right_panel_open(true, window, cx);
-        panel.update(cx, |p, cx| {
-            p.select(crate::right_panel::RightTab::Swarm, cx)
-        });
     }
 
     /// Read a lead's saved board off the UI thread.

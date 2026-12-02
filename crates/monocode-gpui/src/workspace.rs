@@ -120,6 +120,10 @@ pub(crate) struct Workspace {
     pub right_panel_tab: crate::right_panel::RightTab,
     pub right_panel_width: f32,
     pub right_panel_tabs: Vec<crate::right_panel::RightTab>,
+    /// The iOS simulator column, for a project that builds for iOS.
+    pub ios_dock_open: bool,
+    /// The Android simulator column, for a project that builds for Android.
+    pub android_dock_open: bool,
     pub changes_view: crate::changes::ChangesView,
     /// Each tab's file/review pane beside its chat.
     pub reviews: std::collections::HashMap<i64, crate::review::ReviewState>,
@@ -358,6 +362,8 @@ impl Default for Workspace {
             right_panel_tab: Default::default(),
             right_panel_width: crate::right_panel::WIDTH_DEFAULT,
             right_panel_tabs: crate::right_panel::RightTab::normalize(&[]),
+            ios_dock_open: true,
+            android_dock_open: true,
             changes_view: Default::default(),
             reviews: Default::default(),
             review_owners: Default::default(),

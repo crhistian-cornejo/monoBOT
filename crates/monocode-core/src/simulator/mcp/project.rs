@@ -108,6 +108,99 @@ fn js_app_targets_ios(folder: &Path, ios_folder: bool, app_json: bool, app_confi
         })
 }
 
+/// Whether `root` holds an Android project: a manifest, a Gradle file that
+/// applies the Android plugin, or an Expo / React Native app that builds
+/// for Android. The same limits as [`is_ios_project`].
+pub fn is_android_project(root: &Path) -> bool {
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut seen = 0;
+    while let Some((folder, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        let mut folders = Vec::new();
+        let (mut package_json, mut android_folder, mut app_json, mut app_config) =
+            (false, false, false, false);
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > BUDGET {
+                return false;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if name == "android" {
+                    android_folder = true;
+                }
+                if depth < DEPTH && !name.starts_with('.') && !SKIPPED.contains(&name) {
+                    folders.push(entry.path());
+                }
+            } else if kind.is_file() {
+                match name {
+                    "AndroidManifest.xml" => return true,
+                    "build.gradle" | "build.gradle.kts" => {
+                        if read(&entry.path()).is_some_and(|text| text.contains("com.android")) {
+                            return true;
+                        }
+                    }
+                    "package.json" => package_json = true,
+                    "app.json" => app_json = true,
+                    "app.config.js" | "app.config.ts" => app_config = true,
+                    _ => {}
+                }
+            }
+        }
+        if package_json && js_app_targets_android(&folder, android_folder, app_json, app_config) {
+            return true;
+        }
+        folders.sort();
+        queue.extend(folders.into_iter().map(|path| (path, depth + 1)));
+    }
+    false
+}
+
+/// A JavaScript app that builds for Android: React Native's `android/`
+/// folder, or an Expo config.
+fn js_app_targets_android(
+    folder: &Path,
+    android_folder: bool,
+    app_json: bool,
+    app_config: bool,
+) -> bool {
+    if android_folder {
+        return true;
+    }
+    if app_json && read(&folder.join("app.json")).is_some_and(|text| expo_targets_android(&text)) {
+        return true;
+    }
+    app_config
+        && read(&folder.join("package.json")).is_some_and(|text| {
+            serde_json::from_str::<Value>(&text).is_ok_and(|package| {
+                ["dependencies", "devDependencies"]
+                    .iter()
+                    .any(|key| package[key].get("expo").is_some())
+            })
+        })
+}
+
+/// An `app.json` with an Expo config whose platforms include Android. Expo
+/// builds for iOS and Android when `platforms` is left out.
+pub(crate) fn expo_targets_android(app_json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(app_json) else {
+        return false;
+    };
+    let Some(expo) = value.get("expo").and_then(Value::as_object) else {
+        return false;
+    };
+    match expo.get("platforms").and_then(Value::as_array) {
+        Some(platforms) => platforms.iter().any(|p| p.as_str() == Some("android")),
+        None => true,
+    }
+}
+
 /// An `app.json` with an Expo config whose platforms include iOS. Expo
 /// builds for iOS and Android when `platforms` is left out.
 pub(crate) fn expo_targets_ios(app_json: &str) -> bool {
@@ -248,6 +341,38 @@ mod tests {
         assert!(!expo_targets_ios(r#"{"expo": {"platforms": ["web"]}}"#));
         assert!(!expo_targets_ios(r#"{"name": "x"}"#));
         assert!(!expo_targets_ios("not json"));
+        assert!(expo_targets_android(r#"{"expo": {}}"#));
+        assert!(expo_targets_android(
+            r#"{"expo": {"platforms": ["android", "web"]}}"#
+        ));
+        assert!(!expo_targets_android(r#"{"expo": {"platforms": ["ios"]}}"#));
+    }
+
+    #[test]
+    fn android_projects_count_and_other_folders_do_not() {
+        assert!(is_android_project(
+            tree(&["app/src/main/AndroidManifest.xml"]).path()
+        ));
+        let gradle = tree(&["android/app/build.gradle"]);
+        write(
+            &gradle,
+            "android/app/build.gradle",
+            "apply plugin: 'com.android.application'\n",
+        );
+        assert!(is_android_project(gradle.path()));
+        let expo = tree(&["package.json"]);
+        write(&expo, "app.json", r#"{"expo": {"name": "App"}}"#);
+        assert!(is_android_project(expo.path()));
+        assert!(is_android_project(
+            tree(&["mobile/package.json", "mobile/android/"]).path()
+        ));
+        let ios_only = tree(&["package.json"]);
+        write(&ios_only, "app.json", r#"{"expo": {"platforms": ["ios"]}}"#);
+        assert!(!is_android_project(ios_only.path()));
+        assert!(!is_android_project(
+            tree(&["Cargo.toml", "src/main.rs"]).path()
+        ));
+        assert!(!is_android_project(tree(&["docs/android/notes.md"]).path()));
     }
 
     #[test]

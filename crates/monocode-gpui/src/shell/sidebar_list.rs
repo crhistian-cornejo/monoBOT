@@ -842,53 +842,6 @@ impl Shell {
         true
     }
 
-    /// RailZoneSwitch: Code holds projects, Monos and sessions; Agents holds
-    /// the user's bots and groups. The segmented control Settings uses.
-    pub(super) fn rail_zone_switch(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let agents = self.workspace.agents_zone;
-        let option = |id: &'static str, label: &'static str, path: &'static str, on: bool| {
-            div()
-                .id(id)
-                .debug_selector(move || format!("rail-zone-{id}"))
-                .role(Role::Tab)
-                .aria_label(label)
-                .aria_selected(on)
-                .tooltip(chrome_tip(label, None))
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py_1()
-                .when(on, |d| d.bg(content(0.1)).text_color(content(1.)))
-                .when(!on, |d| {
-                    d.text_color(content(0.5))
-                        .hover(|s| s.text_color(content(1.)))
-                })
-                .child(icon(path, 14.))
-                .child(div().truncate().child(label))
-        };
-        div()
-            .id("rail-zone")
-            .role(Role::TabList)
-            .aria_label("Sidebar zone")
-            .grid()
-            .grid_cols(2)
-            .gap(px(2.))
-            .p(px(2.))
-            .border_1()
-            .border_color(content(0.1))
-            .text_size(px(12.))
-            .child(option("code", "Code", "code", !agents).on_click(
-                cx.listener(|this, _, window, cx| this.set_agents_zone(false, window, cx)),
-            ))
-            .child(option("agents", "Agents", "bot", agents).on_click(
-                cx.listener(|this, _, window, cx| this.set_agents_zone(true, window, cx)),
-            ))
-            .into_any_element()
-    }
-
     /// App.tsx's onRailZoneChange: Agents always shows one of the bots, and
     /// Code puts the open bot away for the project's own tab.
     pub(super) fn set_agents_zone(

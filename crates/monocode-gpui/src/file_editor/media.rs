@@ -656,6 +656,23 @@ impl gpui::Render for MediaPreview {
     }
 }
 
+/// The system player for a local video, used by the Video tab.
+#[cfg(target_os = "macos")]
+pub(crate) struct LocalPlayer(video::Video);
+
+#[cfg(target_os = "macos")]
+impl LocalPlayer {
+    pub(crate) fn new(path: String) -> Self {
+        Self(video::Video::new(path))
+    }
+    pub(crate) fn element(&self) -> gpui::AnyElement {
+        self.0.element()
+    }
+    pub(crate) fn hide(&self) {
+        self.0.hide();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

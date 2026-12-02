@@ -20,6 +20,8 @@ mod chrome;
 mod deck;
 mod diff;
 mod media;
+#[cfg(target_os = "macos")]
+pub(crate) use media::LocalPlayer;
 mod office;
 #[cfg(test)]
 mod office_tests;

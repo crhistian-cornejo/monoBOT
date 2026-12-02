@@ -350,6 +350,39 @@ impl Html {
             let _ = unsafe { view.web.reload() };
         }
     }
+    /// Loads another page or player. A view that is not on screen yet picks
+    /// this up the next time it is created.
+    pub(crate) fn navigate(&mut self, browse: Browse, cx: &mut Context<Self>) {
+        self.browse = Some(browse);
+        #[cfg(target_os = "macos")]
+        self.load_browse();
+        cx.notify();
+    }
+    #[cfg(target_os = "macos")]
+    fn load_browse(&self) {
+        let Some(browse) = self.browse.clone() else {
+            return;
+        };
+        let held = self.view.borrow();
+        let Some(view) = held.as_ref() else {
+            return;
+        };
+        unsafe {
+            match browse {
+                Browse::Page(url) => {
+                    if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
+                        let _ = view.web.loadRequest(&NSURLRequest::requestWithURL(&url));
+                    }
+                }
+                Browse::Player { html, origin } => {
+                    let base = NSURL::URLWithString(&NSString::from_str(&origin));
+                    let _ = view
+                        .web
+                        .loadHTMLString_baseURL(&NSString::from_str(&html), base.as_deref());
+                }
+            }
+        }
+    }
     /// Shows another body, such as the same email once its pictures landed.
     pub(crate) fn set_body(&mut self, body: String, cx: &mut Context<Self>) {
         if self.body != body {

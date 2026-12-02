@@ -2069,19 +2069,14 @@ impl Monos {
     ) -> AnyElement {
         self.rail_ids.clear();
         self.unified = true;
-        let captains = self.rail_impl(None, false, false, agents::Section::Captains, cx);
-        // Captains' group chats, with their calls, under the Captains.
-        let groups = self.rail_impl(None, false, false, agents::Section::Groups, cx);
         // Workstreams have their own page, opened from the sidebar's foot.
+        // Captains and their group chats are not part of the IDE sidebar.
         let monos = self.rail_impl(project, false, false, agents::Section::Coding, cx);
         self.unified = false;
         div()
             .w_full()
             .flex()
             .flex_col()
-            .child(captains)
-            .child(groups)
-            .children(self.roles_surface(cx))
             .child(monos)
             .into_any_element()
     }

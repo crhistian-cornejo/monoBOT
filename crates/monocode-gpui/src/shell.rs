@@ -1920,6 +1920,7 @@ impl Shell {
                 p.set_terminal_tab(terminal_tab, cx);
             });
         }
+        self.sync_docks(cx);
         self.sync_swarm(cx);
     }
     fn select_classic_sidebar_tab(
@@ -1968,6 +1969,8 @@ impl Shell {
                 .clone()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
+            classic_sidebar::ClassicSidebarTab::Browser => panel.browser.clone().into_any_element(),
+            classic_sidebar::ClassicSidebarTab::Video => panel.video.clone().into_any_element(),
             classic_sidebar::ClassicSidebarTab::Swarm => panel
                 .swarm
                 .clone()
@@ -2118,6 +2121,11 @@ impl Shell {
                     PanelEvent::Reordered(order) => this.workspace.right_panel_tabs = order.clone(),
                     PanelEvent::AgentsTab => {
                         this.agents_tab_changed(cx);
+                        return;
+                    }
+                    PanelEvent::MobileTargets => {
+                        this.sync_docks(cx);
+                        cx.notify();
                         return;
                     }
                     PanelEvent::AddToChat { text, image } => {

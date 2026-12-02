@@ -10,6 +10,10 @@ pub(super) enum ClassicSidebarTab {
     Sessions,
     Files,
     Changes,
+    /// The in-app browser. Part of the saved order.
+    Browser,
+    /// The video player. Part of the saved order.
+    Video,
     /// The board of the chat in view's swarm, while it has one. It ends the
     /// strip and stays out of the saved order, as Swarm does in the panel.
     Swarm,
@@ -24,6 +28,8 @@ impl ClassicSidebarTab {
             Self::Sessions => "sessions",
             Self::Files => "files",
             Self::Changes => "changes",
+            Self::Browser => "browser",
+            Self::Video => "video",
             Self::Swarm => "swarm",
             Self::Agents => "agents",
         }
@@ -34,6 +40,8 @@ impl ClassicSidebarTab {
         match id {
             "files" => Self::Files,
             "changes" => Self::Changes,
+            "browser" => Self::Browser,
+            "video" => Self::Video,
             _ => Self::Sessions,
         }
     }
@@ -43,6 +51,8 @@ impl ClassicSidebarTab {
             Self::Sessions => None,
             Self::Files => Some(RightTab::Files),
             Self::Changes => Some(RightTab::Changes),
+            Self::Browser => Some(RightTab::Browser),
+            Self::Video => Some(RightTab::Video),
             Self::Swarm => Some(RightTab::Swarm),
             Self::Agents => Some(RightTab::Agents),
         }
@@ -53,6 +63,8 @@ impl ClassicSidebarTab {
             Self::Sessions => "Sessions",
             Self::Files => "Explorer",
             Self::Changes => "Changes",
+            Self::Browser => "Browser",
+            Self::Video => "Video",
             Self::Swarm => "Swarm",
             Self::Agents => "Agents",
         }
@@ -63,8 +75,10 @@ impl ClassicSidebarTab {
             Self::Sessions => 0,
             Self::Files => 1,
             Self::Changes => 2,
-            Self::Swarm => 3,
-            Self::Agents => 4,
+            Self::Browser => 3,
+            Self::Video => 4,
+            Self::Swarm => 5,
+            Self::Agents => 6,
         }
     }
 
@@ -73,12 +87,14 @@ impl ClassicSidebarTab {
         for id in order
             .iter()
             .map(String::as_str)
-            .chain(["sessions", "files", "changes"])
+            .chain(["sessions", "files", "changes", "browser", "video"])
         {
             let tab = match id {
                 "sessions" => Self::Sessions,
                 "files" => Self::Files,
                 "changes" => Self::Changes,
+                "browser" => Self::Browser,
+                "video" => Self::Video,
                 _ => continue,
             };
             if !tabs.contains(&tab) {
@@ -91,7 +107,7 @@ impl ClassicSidebarTab {
 
 #[derive(Default)]
 pub(super) struct WorkspaceTabs {
-    bounds: [AnchorSlot; 5],
+    bounds: [AnchorSlot; 7],
     drag: Option<WorkspaceTabDrag>,
     shifts: HashMap<ClassicSidebarTab, TabShift>,
     skip_click: bool,
@@ -500,13 +516,7 @@ impl Shell {
         } else {
             String::new()
         };
-        let mut tabs = ClassicSidebarTab::normalize(&self.workspace.classic_sidebar_tab_order);
-        if self.classic_swarm_available(cx) {
-            tabs.push(ClassicSidebarTab::Swarm);
-        }
-        if self.classic_agents_available(cx) {
-            tabs.push(ClassicSidebarTab::Agents);
-        }
+        let tabs = ClassicSidebarTab::normalize(&self.workspace.classic_sidebar_tab_order);
         // Equal tabs share the strip after px-2 and its 1pt gaps; each
         // button has a further 8pt of horizontal padding per side.
         let count = tabs.len() as f32;

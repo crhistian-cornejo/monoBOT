@@ -6,11 +6,13 @@
 mod accounts;
 mod activity;
 mod agents_pane;
+mod android_pane;
 mod app_menu;
 mod app_window;
 mod arcade;
 mod assets;
 mod automations;
+mod browser_pane;
 mod changes;
 mod citation_card;
 mod composer_completion;
@@ -107,6 +109,7 @@ mod theme;
 mod traffic_lights;
 mod transcript;
 mod usage_footer;
+mod video_pane;
 mod visuals;
 #[cfg(test)]
 mod wheel_glide_tests;

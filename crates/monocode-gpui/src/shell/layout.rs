@@ -239,7 +239,7 @@ impl Shell {
                 cx,
             )];
         }
-        let card = self.workspace_content(right_shown, right_width, full, window, cx);
+        let card = self.workspace_content(right_shown, true, right_width, full, window, cx);
         let card = div()
             .id("rounded-main-pane")
             .debug_selector(|| "rounded-main-pane".into())
@@ -344,6 +344,141 @@ impl Shell {
                 .into_any_element(),
         ]
     }
+    /// Keeps the iOS and Android columns in step with the project and with
+    /// whether the user left them open.
+    pub(super) fn sync_docks(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.right_panel.clone() else {
+            return;
+        };
+        let visible = self.settings.is_none() && !self.app_view_open() && !self.search_page();
+        let ios = visible && self.workspace.ios_dock_open;
+        let android = visible && self.workspace.android_dock_open;
+        panel.update(cx, |panel, cx| panel.set_docks(ios, android, cx));
+    }
+    fn device_docks(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.app_view_open() || self.settings.is_some() || self.search_page() {
+            return Vec::new();
+        }
+        let Some(panel) = self.right_panel.clone() else {
+            return Vec::new();
+        };
+        let (ios, android) = panel.read(cx).mobile_offers();
+        let mut columns = Vec::new();
+        if ios {
+            columns.push(self.device_column(true, cx));
+        }
+        if android {
+            columns.push(self.device_column(false, cx));
+        }
+        columns
+    }
+    fn device_column(&mut self, ios: bool, cx: &mut Context<Self>) -> AnyElement {
+        let open = if ios {
+            self.workspace.ios_dock_open
+        } else {
+            self.workspace.android_dock_open
+        };
+        let (name, toggle) = if ios {
+            ("iOS", "ios-dock-toggle")
+        } else {
+            ("Android", "android-dock-toggle")
+        };
+        if !open {
+            return div()
+                .id(toggle)
+                .debug_selector(move || toggle.into())
+                .role(Role::Button)
+                .aria_label(format!("Open the {name} simulator"))
+                .tooltip(chrome_tip(format!("{name} simulator"), None))
+                .w(px(36.))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .cursor_pointer()
+                .border_l_1()
+                .border_color(crate::right_panel::stroke())
+                .bg(pane_fill())
+                .hover(|s| s.bg(content(0.06)))
+                .child(icon("smart-phone", 16.).text_color(content(0.7)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(content(0.7))
+                        .child(name),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if ios {
+                        this.workspace.ios_dock_open = true;
+                    } else {
+                        this.workspace.android_dock_open = true;
+                    }
+                    this.sync_docks(cx);
+                    this.persist(cx);
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
+        let panel = self.right_panel.clone().unwrap();
+        let body = if ios {
+            panel.update(cx, |panel, cx| panel.ios_body(cx))
+        } else {
+            panel.update(cx, |panel, cx| panel.android_body(cx))
+        };
+        let column = if ios { "ios-dock" } else { "android-dock" };
+        let close = if ios {
+            "ios-dock-close"
+        } else {
+            "android-dock-close"
+        };
+        div()
+            .id(column)
+            .debug_selector(move || column.into())
+            .role(Role::Group)
+            .aria_label(format!("{name} simulator"))
+            .w(px(320.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .border_l_1()
+            .border_color(crate::right_panel::stroke())
+            .bg(pane_fill())
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(content(0.7))
+                            .child(format!("{name} simulator")),
+                    )
+                    .child(icon_button(close, "Close", "close").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if ios {
+                                this.workspace.ios_dock_open = false;
+                            } else {
+                                this.workspace.android_dock_open = false;
+                            }
+                            this.sync_docks(cx);
+                            this.persist(cx);
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
     fn classic_body(
         &mut self,
         sidebar_width: f32,
@@ -360,7 +495,7 @@ impl Shell {
         };
         // The right panel runs beside the workspace column above the footer,
         // so opening it pushes the tabs and body while the footer spans across.
-        let card = self.workspace_content(false, right_width, full, window, cx);
+        let card = self.workspace_content(false, false, right_width, full, window, cx);
         let panel = self
             .right_panel
             .clone()
@@ -387,6 +522,12 @@ impl Shell {
         let show_navigation = !spans_window;
         let navigation = show_navigation.then(|| self.navigation(cx));
         let corner = (self.settings.is_none() && !original).then(|| self.panel_toggle(window, cx));
+        let docks = self.device_docks(cx);
+        let (left_docks, right_docks) = if original {
+            (docks, Vec::new())
+        } else {
+            (Vec::new(), docks)
+        };
         let body = div()
             .flex_1()
             .min_h_0()
@@ -440,6 +581,7 @@ impl Shell {
                         ),
                 )
             })
+            .children(left_docks)
             .child(
                 div()
                     .flex_1()
@@ -480,6 +622,7 @@ impl Shell {
                                     .children(tab_bar)
                                     .child(card),
                             )
+                            .children(right_docks)
                             .children(
                                 panel.map(|panel| div().h_full().bg(pane_fill()).child(panel)),
                             ),
@@ -741,6 +884,7 @@ impl Shell {
     fn workspace_content(
         &mut self,
         right_shown: bool,
+        simulators: bool,
         right_width: f32,
         full: f32,
         window: &mut Window,
@@ -768,6 +912,11 @@ impl Shell {
             .right_panel
             .clone()
             .filter(|_| right_shown && self.settings.is_none());
+        let docks = if simulators {
+            self.device_docks(cx)
+        } else {
+            Vec::new()
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -811,6 +960,7 @@ impl Shell {
                         }),
                 ),
             )
+            .children(docks)
             .when_some(panel, |d, panel| {
                 d.child(self.right_panel_frame(panel, right_width, full, window, cx))
             })
@@ -986,6 +1136,8 @@ mod tests {
                 shell.activate_session(if swift_active { swift } else { rust }, w, cx);
                 shell.set_right_panel_open(true, w, cx);
                 shell.workspace.right_panel_width = crate::right_panel::WIDTH_MIN;
+                shell.workspace.ios_dock_open = false;
+                shell.workspace.android_dock_open = false;
                 let panel = shell.right_panel.clone().unwrap();
                 panel.update(cx, |panel, cx| panel.set_simulator_connector(true, cx));
                 panel
@@ -1004,10 +1156,10 @@ mod tests {
         let (window, panel, _, _) = simulator_window(cx, (&swift, &rust), true);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
-        let tab = visual.debug_bounds("right-panel-tab-Simulator").unwrap();
+        let tab = visual.debug_bounds("ios-dock-toggle").unwrap();
         let search = visual.debug_bounds("titlebar-file-search").unwrap();
-        assert!(tab.right() <= search.left());
-        // Nothing of the simulator exists until its tab is opened.
+        assert!(tab.right() <= search.left() || tab.left() >= search.right());
+        // Nothing of the simulator exists until its column is opened.
         window
             .update(visual, |_, _, cx| {
                 assert!(panel.read(cx).simulator_pane().is_none())
@@ -1018,7 +1170,7 @@ mod tests {
         assert!(visual.debug_bounds("simulator-header").is_some());
         window
             .update(visual, |_, _, cx| {
-                assert_eq!(panel.read(cx).tab(), RightTab::Simulator);
+                assert_ne!(panel.read(cx).tab(), RightTab::Simulator);
                 assert!(panel.read(cx).simulator_pane().is_some());
                 panel.update(cx, |panel, cx| panel.set_simulator_connector(false, cx));
                 assert_eq!(panel.read(cx).tab(), RightTab::Files);
@@ -1026,7 +1178,8 @@ mod tests {
             })
             .unwrap();
         visual.refresh().unwrap();
-        assert!(visual.debug_bounds("right-panel-tab-Simulator").is_none());
+        assert!(visual.debug_bounds("ios-dock-toggle").is_none());
+        assert!(visual.debug_bounds("ios-dock").is_none());
         assert!(visual.debug_bounds("simulator-header").is_none());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1039,10 +1192,13 @@ mod tests {
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("right-panel-tab-Simulator").is_none());
+        assert!(visual.debug_bounds("ios-dock-toggle").is_none());
         window
             .update(visual, |_, _, cx| {
                 let panel = panel.read(cx);
                 assert!(panel.tabs().contains(&RightTab::Files));
+                assert!(panel.tabs().contains(&RightTab::Browser));
+                assert!(panel.tabs().contains(&RightTab::Video));
                 assert!(!panel.simulator_tab());
                 assert!(!panel.tabs().contains(&RightTab::Simulator));
                 // No pane, so no simctl, device polling or framebuffer.
@@ -1059,7 +1215,7 @@ mod tests {
         let (window, panel, swift, rust) = simulator_window(cx, (&swift_dir, &rust_dir), true);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.refresh().unwrap();
-        let tab = visual.debug_bounds("right-panel-tab-Simulator").unwrap();
+        let tab = visual.debug_bounds("ios-dock-toggle").unwrap();
         visual.simulate_click(tab.center(), Default::default());
         visual.refresh().unwrap();
         assert!(visual.debug_bounds("simulator-header").is_some());
@@ -1071,11 +1227,11 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         visual.refresh().unwrap();
-        assert!(visual.debug_bounds("right-panel-tab-Simulator").is_none());
+        assert!(visual.debug_bounds("ios-dock").is_none());
         assert!(visual.debug_bounds("simulator-header").is_none());
         window
             .update(visual, |_, _, cx| {
-                assert_eq!(panel.read(cx).tab(), RightTab::Files);
+                assert_ne!(panel.read(cx).tab(), RightTab::Simulator);
                 let pane = panel.read(cx).simulator_pane().unwrap().clone();
                 assert!(!pane.read(cx).is_shown());
             })
@@ -1087,7 +1243,10 @@ mod tests {
             .unwrap();
         visual.run_until_parked();
         visual.refresh().unwrap();
-        assert!(visual.debug_bounds("right-panel-tab-Simulator").is_some());
+        assert!(
+            visual.debug_bounds("ios-dock").is_some()
+                || visual.debug_bounds("ios-dock-toggle").is_some()
+        );
         window
             .update(visual, |_, _, cx| assert!(panel.read(cx).simulator_tab()))
             .unwrap();

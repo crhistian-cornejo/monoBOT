@@ -1,17 +1,16 @@
-//! Sidebar.tsx's inset `RightPanel`: the project tools beside the card, with
-//! reorderable Explorer / Changes / History tabs in the title bar, a
-//! Terminal tab when the terminal lives in the panel, a trailing Swarm
-//! tab while the chat in view has an orchestration board, an Agents tab
-//! while its Claude chat has subagents or workflows, and a Simulator tab on
-//! a Mac while the iOS Simulator connector is on and the project is an iOS
-//! or Swift project. An In flight tab lists what the Captains track while
-//! anything is in flight, unless the user moved it to a popover.
+//! The right sidebar: reorderable Explorer, History, Browser and Video tabs,
+//! plus a Terminal tab when the terminal lives in the panel. iOS and Android
+//! simulators are their own columns beside this panel, not tabs. Swarm,
+//! Agents and In flight stay out of the strip: focused and classic are the
+//! IDE.
 //!
 //! With focus in the panel, Ctrl+Tab / Ctrl+Shift+Tab (or ⌘⇧] / ⌘⇧[) move
 //! between its tabs; the tab strip is a Tab stop whose arrows, Home and End
 //! pick a tab and Enter or Down moves into it.
 use crate::{
     agents_pane::AgentsPane,
+    android_pane::AndroidPane,
+    browser_pane::BrowserPane,
     changes::Changes,
     explorer::Explorer,
     git_status::{GitChanged, ProjectGit},
@@ -21,6 +20,7 @@ use crate::{
     simulator_pane::SimulatorPane,
     swarm::SwarmPanel,
     theme::*,
+    video_pane::VideoPane,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontFeatures,
@@ -115,6 +115,10 @@ pub(crate) enum RightTab {
     Files,
     Changes,
     Graph,
+    /// The in-app browser. Part of the saved order.
+    Browser,
+    /// The video player. Part of the saved order.
+    Video,
     /// The project's terminal, when it opens in the panel. Never part of
     /// the saved order.
     Terminal,
@@ -138,6 +142,8 @@ impl RightTab {
             Self::Files => "Explorer",
             Self::Changes => "Changes",
             Self::Graph => "History",
+            Self::Browser => "Browser",
+            Self::Video => "Video",
             Self::Terminal => "Terminal",
             Self::Swarm => "Swarm",
             Self::Simulator => "Simulator",
@@ -151,6 +157,8 @@ impl RightTab {
             Self::Files => "The project's files",
             Self::Changes => "Uncommitted changes",
             Self::Graph => "Commits and branches",
+            Self::Browser => "Browse the web",
+            Self::Video => "Play a video",
             Self::Terminal => "The project's terminal",
             Self::Swarm => "The board of this chat's swarm",
             Self::Simulator => "The booted iOS Simulator",
@@ -174,7 +182,10 @@ impl RightTab {
     /// Changes has no tab; the title bar's diff stat opens it.
     pub(crate) fn normalize(order: &[RightTab]) -> Vec<RightTab> {
         let mut out = Vec::new();
-        for tab in order.iter().chain(&[Self::Files, Self::Graph]) {
+        for tab in order
+            .iter()
+            .chain(&[Self::Files, Self::Graph, Self::Browser, Self::Video])
+        {
             if !tab.transient() && !out.contains(tab) {
                 out.push(*tab);
             }
@@ -188,6 +199,8 @@ pub(crate) enum PanelEvent {
     Reordered(Vec<RightTab>),
     /// The Agents tab came or went.
     AgentsTab,
+    /// An iOS or Android project came or went, so the simulator columns move.
+    MobileTargets,
     /// The Simulator inspector's "Add to chat": text for the active chat's
     /// draft and an image to attach.
     AddToChat {
@@ -422,9 +435,12 @@ pub(crate) struct RightPanel {
     /// Whether the Terminal tab follows the others; the shell draws its pane.
     terminal_tab: bool,
     pub(crate) swarm: Entity<SwarmPanel>,
-    /// Made the first time its tab is shown: elsewhere nothing of the
+    pub(crate) browser: Entity<BrowserPane>,
+    pub(crate) video: Entity<VideoPane>,
+    /// Made the first time its column is opened: elsewhere nothing of the
     /// simulator exists.
     simulator: Option<Entity<SimulatorPane>>,
+    android: Option<Entity<AndroidPane>>,
     git: Entity<ProjectGit>,
     pub(crate) agents: Entity<AgentsPane>,
     pub(crate) in_flight: Entity<InFlightPane>,
@@ -445,9 +461,16 @@ pub(crate) struct RightPanel {
     /// The check under way, and whether the files changed while it ran.
     ios_check: Option<(String, Task<()>)>,
     ios_check_again: bool,
-    /// The saved tab was the Simulator: it comes back once the project's
-    /// answer arrives, unless the user picked another tab first.
+    /// The saved tab was the Simulator: kept so an old workspace does not
+    /// treat that tab as the current one. The simulator is a column now.
     restore_simulator: bool,
+    /// Whether the iOS or Android column is on screen.
+    ios_dock_shown: bool,
+    android_dock_shown: bool,
+    android_tab: bool,
+    android_projects: HashMap<String, bool>,
+    android_check: Option<(String, Task<()>)>,
+    android_check_again: bool,
     /// Classic reserves the title bar's height; rounded content starts at
     /// the card's top edge, below the window-wide title bar.
     top_inset: f32,
@@ -477,6 +500,8 @@ impl RightPanel {
         let changes = cx.new(|cx| Changes::new(git.clone(), window, cx));
         let history = cx.new(|cx| History::new(git.clone(), window, cx));
         let swarm = cx.new(SwarmPanel::new);
+        let browser = cx.new(BrowserPane::new);
+        let video = cx.new(VideoPane::new);
         let agents = cx.new(AgentsPane::new);
         let in_flight = cx.new(InFlightPane::new);
         let subscriptions = vec![
@@ -514,7 +539,10 @@ impl RightPanel {
             changes,
             history,
             swarm,
+            browser,
+            video,
             simulator: None,
+            android: None,
             git,
             agents,
             in_flight,
@@ -528,6 +556,12 @@ impl RightPanel {
             ios_check: None,
             ios_check_again: false,
             restore_simulator: tab == RightTab::Simulator && simulator_connector,
+            ios_dock_shown: false,
+            android_dock_shown: false,
+            android_tab: false,
+            android_projects: HashMap::new(),
+            android_check: None,
+            android_check_again: false,
             // The board or agents that were in view may be gone, and whether
             // the project is an iOS one is not known yet; Explorer stands in.
             tab: if matches!(
@@ -551,29 +585,19 @@ impl RightPanel {
             _subscriptions: subscriptions,
         };
         panel.check_ios_project(cx);
+        panel.check_android_project(cx);
         panel
     }
     pub(crate) fn tab(&self) -> RightTab {
         self.tab
     }
-    /// The tabs in strip order: the saved two, with Terminal between them
-    /// when enabled and Swarm at the end while there is a board.
+    /// The tabs in strip order: the saved tools, with Terminal between the
+    /// first and the rest when it lives here. Swarm, Agents, In flight and
+    /// the simulators are not tabs.
     pub(crate) fn tabs(&self) -> Vec<RightTab> {
         let mut tabs = self.order.clone();
         if self.terminal_tab {
             tabs.insert(1.min(tabs.len()), RightTab::Terminal);
-        }
-        if self.swarm_tab {
-            tabs.push(RightTab::Swarm);
-        }
-        if self.agents_tab {
-            tabs.push(RightTab::Agents);
-        }
-        if self.simulator_tab {
-            tabs.push(RightTab::Simulator);
-        }
-        if self.in_flight_tab {
-            tabs.push(RightTab::InFlight);
         }
         tabs
     }
@@ -586,6 +610,8 @@ impl RightPanel {
             RightTab::Files => ("right-panel-tab-Explorer", "file-script"),
             RightTab::Changes => ("right-panel-tab-Changes", "git-branch"),
             RightTab::Graph => ("right-panel-tab-History", "clock"),
+            RightTab::Browser => ("right-panel-tab-Browser", "globe"),
+            RightTab::Video => ("right-panel-tab-Video", "play"),
             RightTab::Terminal => ("right-panel-tab-Terminal", "terminal"),
             RightTab::Swarm => ("right-panel-tab-Swarm", "users"),
             RightTab::Simulator => ("right-panel-tab-Simulator", "smart-phone"),
@@ -628,10 +654,12 @@ impl RightPanel {
             // Another project's answer, or none until its check returns.
             self.restore_simulator = false;
             self.sync_simulator_tab(cx);
+            self.sync_android_tab(cx);
         }
         // A cheap, shallow look again: a project may have gained (or lost)
-        // its Xcode project since the last one.
+        // its Xcode or Android project since the last one.
         self.check_ios_project(cx);
+        self.check_android_project(cx);
     }
     /// Looks, off the interface thread, whether the project in view is an
     /// iOS or Swift project. Only while the connector is on: otherwise the
@@ -676,8 +704,8 @@ impl RightPanel {
         });
         self.ios_check = Some((checking, task));
     }
-    /// Offers the tab, or takes it away (Explorer takes over), from the
-    /// connector and the project's last answer.
+    /// Offers the iOS column, or takes it away, from the connector and the
+    /// project's last answer.
     fn sync_simulator_tab(&mut self, cx: &mut Context<Self>) {
         let enabled = cfg!(target_os = "macos")
             && self.simulator_connector
@@ -686,14 +714,95 @@ impl RightPanel {
             return;
         }
         self.simulator_tab = enabled;
-        if enabled && self.restore_simulator && self.tab == RightTab::Files {
-            self.restore_simulator = false;
-            self.show(RightTab::Simulator, cx);
-        } else if !enabled && self.tab == RightTab::Simulator {
+        self.restore_simulator = false;
+        if !enabled && self.tab == RightTab::Simulator {
             self.show(RightTab::Files, cx);
-        } else {
-            cx.notify();
         }
+        cx.emit(PanelEvent::MobileTargets);
+        cx.notify();
+    }
+    fn check_android_project(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        if project.is_empty() || project == "~" {
+            return;
+        }
+        if let Some((checking, _)) = &self.android_check
+            && *checking == project
+        {
+            self.android_check_again = true;
+            return;
+        }
+        self.android_check_again = false;
+        let work = cx.background_executor().spawn({
+            let project = project.clone();
+            async move {
+                monocode_core::simulator::mcp::project::is_android_project(std::path::Path::new(
+                    &project,
+                ))
+            }
+        });
+        let checking = project.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let android = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.android_check = None;
+                this.android_projects.insert(project.clone(), android);
+                if this.project == project {
+                    this.sync_android_tab(cx);
+                }
+                if std::mem::take(&mut this.android_check_again) {
+                    this.check_android_project(cx);
+                }
+            });
+        });
+        self.android_check = Some((checking, task));
+    }
+    fn sync_android_tab(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.android_projects.get(&self.project) == Some(&true);
+        if self.android_tab == enabled {
+            return;
+        }
+        self.android_tab = enabled;
+        cx.emit(PanelEvent::MobileTargets);
+        cx.notify();
+    }
+    /// Whether the project in view builds for iOS and for Android.
+    pub(crate) fn mobile_offers(&self) -> (bool, bool) {
+        (self.simulator_tab, self.android_tab)
+    }
+    /// Shows or hides the simulator columns. A column that has never been
+    /// opened does not start its device.
+    pub(crate) fn set_docks(&mut self, ios: bool, android: bool, cx: &mut Context<Self>) {
+        let ios = ios && self.simulator_tab;
+        let android = android && self.android_tab;
+        if self.ios_dock_shown == ios
+            && self.android_dock_shown == android
+            && !(ios && self.simulator.is_none())
+            && !(android && self.android.is_none())
+        {
+            return;
+        }
+        self.ios_dock_shown = ios;
+        self.android_dock_shown = android;
+        if ios {
+            self.simulator(cx)
+                .update(cx, |pane, cx| pane.set_shown(true, cx));
+        } else if let Some(pane) = &self.simulator {
+            pane.update(cx, |pane, cx| pane.set_shown(false, cx));
+        }
+        if android {
+            self.android_pane(cx)
+                .update(cx, |pane, cx| pane.set_shown(true, cx));
+        } else if let Some(pane) = &self.android {
+            pane.update(cx, |pane, cx| pane.set_shown(false, cx));
+        }
+        cx.notify();
+    }
+    pub(crate) fn ios_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.simulator(cx).into_any_element()
+    }
+    pub(crate) fn android_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.android_pane(cx).into_any_element()
     }
     /// The pane, made the first time it is shown.
     fn simulator(&mut self, cx: &mut Context<Self>) -> Entity<SimulatorPane> {
@@ -714,6 +823,14 @@ impl RightPanel {
         self.simulator = Some(simulator.clone());
         simulator
     }
+    fn android_pane(&mut self, cx: &mut Context<Self>) -> Entity<AndroidPane> {
+        if let Some(pane) = &self.android {
+            return pane.clone();
+        }
+        let pane = cx.new(AndroidPane::new);
+        self.android = Some(pane.clone());
+        pane
+    }
     pub(crate) fn swarm_tab(&self) -> bool {
         self.swarm_tab
     }
@@ -726,7 +843,9 @@ impl RightPanel {
             return;
         }
         self.agents_tab = enabled;
-        self.transient_changed(RightTab::Agents, enabled, cx);
+        if !enabled && self.tab == RightTab::Agents {
+            self.show(RightTab::Files, cx);
+        }
         cx.emit(PanelEvent::AgentsTab);
         cx.notify();
     }
@@ -736,7 +855,9 @@ impl RightPanel {
             return;
         }
         self.in_flight_tab = enabled;
-        self.transient_changed(RightTab::InFlight, enabled, cx);
+        if !enabled && self.tab == RightTab::InFlight {
+            self.show(RightTab::Files, cx);
+        }
         cx.notify();
     }
     /// Adds or removes the Swarm tab; Explorer takes over when it goes.
@@ -745,12 +866,14 @@ impl RightPanel {
             return;
         }
         self.swarm_tab = enabled;
-        self.transient_changed(RightTab::Swarm, enabled, cx);
+        if !enabled && self.tab == RightTab::Swarm {
+            self.show(RightTab::Files, cx);
+        }
         cx.notify();
     }
-    /// A transient tab came or went. Going while selected, Explorer takes
-    /// over and the tab is remembered; coming back, it is selected again if
-    /// Explorer still stands in for it.
+    /// A transient tab came or went. The IDE no longer puts these back on
+    /// the strip, so nothing calls this.
+    #[allow(dead_code)]
     fn transient_changed(&mut self, tab: RightTab, enabled: bool, cx: &mut Context<Self>) {
         if !enabled && self.tab == tab {
             self.show(RightTab::Files, cx);
@@ -835,11 +958,17 @@ impl RightPanel {
         });
         self.swarm
             .update(cx, |s, cx| s.set_shown(shown && tab == RightTab::Swarm, cx));
-        // Not an iOS project, or never opened: nothing to make or stop.
+        self.browser.update(cx, |pane, cx| {
+            pane.set_shown(shown && tab == RightTab::Browser, cx)
+        });
+        self.video.update(cx, |pane, cx| {
+            pane.set_shown(shown && tab == RightTab::Video, cx)
+        });
+        // The simulator columns own their panes. A leftover Simulator tab
+        // from an older workspace still shows the iOS pane here.
         let simulator = shown && tab == RightTab::Simulator && self.simulator_tab;
-        if simulator || self.simulator.is_some() {
-            self.simulator(cx)
-                .update(cx, |s, cx| s.set_shown(simulator, cx));
+        if simulator {
+            self.simulator(cx).update(cx, |s, cx| s.set_shown(true, cx));
         }
         self.agents.update(cx, |a, cx| {
             a.set_shown(shown && tab == RightTab::Agents, cx)
@@ -855,6 +984,8 @@ impl RightPanel {
             // panel keeps focus so its keys keep working.
             (true, RightTab::Files) if self.has_project(cx) => self.explorer.focus_handle(cx),
             (true, RightTab::Graph) => self.history.focus_handle(cx),
+            (true, RightTab::Browser) => self.browser.focus_handle(cx),
+            (true, RightTab::Video) => self.video.focus_handle(cx),
             (true, RightTab::Simulator) if self.simulator_tab => self
                 .simulator
                 .as_ref()
@@ -1118,6 +1249,8 @@ impl Render for RightPanel {
                 .clone()
                 .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
                 .into_any_element(),
+            RightTab::Browser => self.browser.clone().into_any_element(),
+            RightTab::Video => self.video.clone().into_any_element(),
             RightTab::Swarm => self
                 .swarm
                 .clone()
@@ -1170,11 +1303,21 @@ mod tests {
     fn tab_order_keeps_known_tabs_once() {
         assert_eq!(
             RightTab::normalize(&[RightTab::Graph, RightTab::Graph]),
-            [RightTab::Graph, RightTab::Files]
+            [
+                RightTab::Graph,
+                RightTab::Files,
+                RightTab::Browser,
+                RightTab::Video
+            ]
         );
         assert_eq!(
             RightTab::normalize(&[RightTab::Changes, RightTab::Graph]),
-            [RightTab::Graph, RightTab::Files]
+            [
+                RightTab::Graph,
+                RightTab::Files,
+                RightTab::Browser,
+                RightTab::Video
+            ]
         );
         assert_eq!(format_integer(1234567), "1,234,567");
         assert_eq!(format_integer(12), "12");
@@ -1239,15 +1382,19 @@ mod keyboard_tests {
             window.focus(&focus, cx);
         });
         visual.run_until_parked();
-        // Files, Terminal, History.
+        // Files, Terminal, History, Browser, Video.
         visual.simulate_keystrokes("ctrl-tab");
         assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Terminal);
         visual.simulate_keystrokes("ctrl-tab");
         assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
         visual.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Browser);
+        visual.simulate_keystrokes("ctrl-tab");
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Video);
+        visual.simulate_keystrokes("ctrl-tab");
         assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Files);
         visual.simulate_keystrokes("ctrl-shift-tab");
-        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Video);
     }
 
     #[gpui::test]
@@ -1268,7 +1415,7 @@ mod keyboard_tests {
         visual.simulate_keystrokes("home");
         assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Files);
         visual.simulate_keystrokes("end");
-        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Graph);
+        assert_eq!(panel.read_with(&visual, |p, _| p.tab()), RightTab::Video);
         // A click on a tab is a pointer: no ring.
         let files = visual
             .debug_bounds("right-panel-tab-Explorer")
@@ -1288,8 +1435,9 @@ mod keyboard_tests {
             // The chat with the board leaves the view, then comes back.
             panel.set_swarm_tab(false, cx);
             assert_eq!(panel.tab(), RightTab::Files);
+            // The IDE does not put the board back on the strip.
             panel.set_swarm_tab(true, cx);
-            assert_eq!(panel.tab(), RightTab::Swarm);
+            assert_eq!(panel.tab(), RightTab::Files);
             // Picked away from in between, it stays put.
             panel.set_swarm_tab(false, cx);
             panel.select(RightTab::Graph, cx);

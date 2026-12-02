@@ -614,7 +614,7 @@ fn swarm_opens_a_run_without_a_card_and_shows_its_tab(cx: &mut TestAppContext) {
             assert_eq!(live.board.title, "Migrate auth");
             let panel = shell.right_panel.clone().unwrap();
             assert!(panel.read(cx).swarm_tab());
-            assert_eq!(panel.read(cx).tab(), crate::right_panel::RightTab::Swarm);
+            assert_ne!(panel.read(cx).tab(), crate::right_panel::RightTab::Swarm);
             // A second /swarm on the same chat is refused.
             let message = monocode_core::follow_up::Message {
                 text: "/swarm Again".into(),
@@ -629,7 +629,7 @@ fn swarm_opens_a_run_without_a_card_and_shows_its_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn classic_shows_the_swarm_as_a_sidebar_tab_until_its_board_goes(cx: &mut TestAppContext) {
+fn classic_keeps_the_sidebar_when_a_swarm_starts_and_when_its_board_goes(cx: &mut TestAppContext) {
     let (window, lead, _dir) = shell(cx);
     window
         .update(cx, |shell, window, cx| {
@@ -649,8 +649,8 @@ fn classic_shows_the_swarm_as_a_sidebar_tab_until_its_board_goes(cx: &mut TestAp
             assert!(shell.classic_swarm_available(cx));
             assert_eq!(
                 shell.classic_sidebar_tab,
-                classic_sidebar::ClassicSidebarTab::Swarm,
-                "a new swarm opens its tab"
+                classic_sidebar::ClassicSidebarTab::Sessions,
+                "a swarm stays with the chat and does not take the sidebar"
             );
             // The tab is never saved as the project's tab.
             assert_ne!(
@@ -993,7 +993,7 @@ fn a_swarm_card_opens_its_board_before_any_agent_and_after_the_panel_closed(
         .update(visual, |shell, _, cx| {
             assert!(shell.workspace.right_panel_open);
             let panel = shell.right_panel.clone().unwrap();
-            assert_eq!(panel.read(cx).tab(), crate::right_panel::RightTab::Swarm);
+            assert_ne!(panel.read(cx).tab(), crate::right_panel::RightTab::Swarm);
         })
         .unwrap();
 }

@@ -693,41 +693,15 @@ mod tests {
         window
             .update(cx, |_, _, cx| {
                 let panel = panel.read(cx);
-                assert!(panel.tabs().contains(&RightTab::InFlight));
+                assert!(
+                    !panel.tabs().contains(&RightTab::InFlight),
+                    "the IDE does not offer the Captains' In flight tab"
+                );
                 let items = panel.in_flight.read(cx).items();
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].title, "Fix the login");
                 assert_eq!(items[0].state, State::Working);
             })
             .unwrap();
-
-        // Its tab, then the item, with real clicks.
-        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.refresh().unwrap();
-        let tab = visual
-            .debug_bounds("right-panel-tab-InFlight")
-            .expect("the In flight tab is in the strip");
-        visual.simulate_click(tab.center(), Default::default());
-        visual.run_until_parked();
-        visual.refresh().unwrap();
-        let selector: &'static str =
-            Box::leak(format!("in-flight-panel-session-{launched}").into_boxed_str());
-        let item = visual
-            .debug_bounds(selector)
-            .expect("the session is listed");
-        visual.simulate_click(item.center(), Default::default());
-        visual.run_until_parked();
-        manager.read_with(visual, |m, _| {
-            assert_eq!(m.active.as_deref(), Some(captain.as_str()));
-            assert!(matches!(m.route, Some(Route::Session(id)) if id == launched));
-        });
-
-        // Unpinned, the tab goes; the list stays a popover in the overview.
-        visual.update(|_, cx| set_dock(InFlightDock::Popover, cx));
-        visual.run_until_parked();
-        visual.update(|_, cx| {
-            assert!(!panel.read(cx).tabs().contains(&RightTab::InFlight));
-            assert_eq!(dock(cx), InFlightDock::Popover);
-        });
     }
 }

@@ -337,11 +337,8 @@ impl Shell {
             .flex_col()
             .overflow_hidden()
             .when(!self.classic_titlebar_spans_window(cx), |d| d.child(header))
-            .when(!compact, |d| {
-                // ProjectRail: Agents keeps only the zone switch above its rail.
-                let agents = self.workspace.agents_zone;
-                d.child(div().px_2().pt_1().pb_2().child(self.rail_zone_switch(cx)))
-                    .when(!agents, |d| d.child(self.original_rail_navigation(cx)))
+            .when(!compact && !self.workspace.agents_zone, |d| {
+                d.child(self.original_rail_navigation(cx))
             })
             .child(
                 div()
@@ -723,18 +720,12 @@ impl Shell {
             .classic_sidebar_tab_order
             .iter()
             .map(String::as_str)
-            .chain(["sessions", "files", "changes"])
+            .chain(["sessions", "files", "changes", "browser", "video"])
         {
             let tab = ClassicSidebarTab::from_id(id);
             if !tabs.contains(&tab) {
                 tabs.push(tab);
             }
-        }
-        if self.classic_swarm_available(cx) {
-            tabs.push(ClassicSidebarTab::Swarm);
-        }
-        if self.classic_agents_available(cx) {
-            tabs.push(ClassicSidebarTab::Agents);
         }
         let mono_rail =
             if self.workspace.project_rail_monos_pinned && self.workspace.preferences.monos {
@@ -773,39 +764,6 @@ impl Shell {
             },
             |(name, mark)| (format!("Switch project, current mono {name}"), mark),
         );
-        // The compact rail's zone button (CompactRailAction), set apart from
-        // what the zone holds; Agents shows only the bots and groups.
-        let agents = self.workspace.agents_zone;
-        let zone = icon_button(
-            "rail-zone-toggle",
-            if agents {
-                "Switch to Code"
-            } else {
-                "Switch to Agents"
-            },
-            if agents { "code" } else { "bot" },
-        )
-        .debug_selector(|| "rail-zone-toggle".into())
-        .size(px(32.))
-        .on_click(
-            cx.listener(move |this, _, window, cx| this.set_agents_zone(!agents, window, cx)),
-        );
-        if agents {
-            let rail = self
-                .monos
-                .clone()
-                .map(|m| m.update(cx, |m, cx| m.agents_rail(true, true, cx)));
-            return div()
-                .w_full()
-                .py(px(6.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.))
-                .child(zone)
-                .children(rail)
-                .into_any();
-        }
         div()
             .w_full()
             .py(px(6.))
@@ -813,8 +771,6 @@ impl Shell {
             .flex_col()
             .items_center()
             .gap(px(6.))
-            .child(zone)
-            .child(div().w(px(24.)).h(px(1.)).bg(content(0.07)))
             .when_some(mono_rail, |d, monos| {
                 d.child(monos)
                     .child(div().w(px(24.)).h(px(1.)).bg(content(0.07)))
@@ -852,6 +808,8 @@ impl Shell {
                     ClassicSidebarTab::Sessions => ("Sessions", "chatting"),
                     ClassicSidebarTab::Files => ("Explorer", "file-script"),
                     ClassicSidebarTab::Changes => ("Changes", "git-branch"),
+                    ClassicSidebarTab::Browser => ("Browser", "globe"),
+                    ClassicSidebarTab::Video => ("Video", "play"),
                     ClassicSidebarTab::Swarm => ("Swarm", "users"),
                     ClassicSidebarTab::Agents => ("Agents", "bot"),
                 };
@@ -870,6 +828,8 @@ impl Shell {
                         ClassicSidebarTab::Sessions => "rail-workspace-sessions",
                         ClassicSidebarTab::Files => "rail-workspace-files",
                         ClassicSidebarTab::Changes => "rail-workspace-changes",
+                        ClassicSidebarTab::Browser => "rail-workspace-browser",
+                        ClassicSidebarTab::Video => "rail-workspace-video",
                         ClassicSidebarTab::Swarm => "rail-workspace-swarm",
                         ClassicSidebarTab::Agents => "rail-workspace-agents",
                     },
@@ -2232,116 +2192,14 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_captains_lead_the_single_sidebar_and_make_bots_from_the_role_menu(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_ide_sidebar_has_no_captains_groups_or_agents_zone(cx: &mut TestAppContext) {
         let (window, _, _) = super::super::tests::window(cx);
-        window
-            .update(cx, |shell, w, cx| shell.set_agents_zone(true, w, cx))
-            .unwrap();
-        cx.run_until_parked();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        // One sidebar: opening an agent keeps the project, its monos and
-        // threads; the personal agents (Captains) lead it.
-        assert!(visual.debug_bounds("rail-zone-agents").is_none());
         assert!(visual.debug_bounds("sidebar-project-button").is_some());
-        let threads = visual.debug_bounds("sidebar-filter-button").unwrap();
-        // With no bot yet it makes the Principal and opens it, which then
-        // wears Orchestrator.
-        let principal_id = window
-            .update(visual, |shell, _, cx| {
-                let monos = shell.monos.clone().unwrap();
-                let monos = monos.read(cx);
-                let principal = monos
-                    .roster
-                    .monos
-                    .iter()
-                    .find(|m| m.is_principal())
-                    .unwrap();
-                assert_eq!(monos.active.as_deref(), Some(principal.id.as_str()));
-                assert_eq!(
-                    shell.workspace.last_bot.as_deref(),
-                    Some(principal.id.as_str())
-                );
-                principal.id.clone()
-            })
-            .unwrap();
-        assert!(visual.debug_bounds("agents-principal-new").is_none());
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        let principal = visual
-            .debug_bounds(leak(format!("mono-rail-{principal_id}")))
-            .unwrap();
-        assert!(principal.bottom() <= threads.top(), "Captains come first");
-        // A Captain's row says Orchestrator on its second line.
-        assert!(
-            visual
-                .debug_bounds(leak(format!("captain-subtitle-{principal_id}")))
-                .is_some()
-        );
-        // The Captains' + opens New Captain: the face it will wear, its name
-        // and the role it starts as, then Create.
-        let row = visual.debug_bounds("sidebar-new-bot").unwrap();
-        visual.simulate_click(row.center(), Default::default());
-        visual.run_until_parked();
-        visual.refresh().unwrap();
-        assert!(visual.debug_bounds("new-captain").is_some());
-        assert!(visual.debug_bounds("new-captain-name").is_some());
-        assert!(
-            visual.debug_bounds("new-captain-role-custom").is_some(),
-            "Blank"
-        );
-        let finance = visual.debug_bounds("new-captain-role-finance").unwrap();
-        visual.simulate_click(finance.center(), Default::default());
-        visual.run_until_parked();
-        visual.refresh().unwrap();
-        let create = visual.debug_bounds("new-captain-create").unwrap();
-        visual.simulate_click(create.center(), Default::default());
-        visual.run_until_parked();
-        visual.refresh().unwrap();
-        assert!(
-            visual.debug_bounds("new-captain").is_none(),
-            "Create closes it"
-        );
-        window
-            .update(visual, |shell, _, cx| {
-                let monos = shell.monos.clone().unwrap();
-                let roster = &monos.read(cx).roster;
-                let bot = roster
-                    .monos
-                    .iter()
-                    .find(|m| m.is_bot() && !m.is_principal())
-                    .unwrap();
-                assert_eq!(bot.bot_role.as_deref(), Some("finance"));
-                assert_eq!(bot.name, "Finance");
-                assert!(bot.specialty.as_deref().unwrap().starts_with("Money"));
-                assert!(shell.workspace.agents_zone);
-            })
-            .unwrap();
-        // Leaving for Code closes the open bot; coming back reopens it.
-        window
-            .update(visual, |shell, w, cx| {
-                let monos = shell.monos.clone().unwrap();
-                let finance = monos
-                    .read(cx)
-                    .roster
-                    .monos
-                    .iter()
-                    .find(|m| m.bot_role.as_deref() == Some("finance"))
-                    .unwrap()
-                    .id
-                    .clone();
-                assert_eq!(shell.workspace.last_bot.as_deref(), Some(finance.as_str()));
-                shell.set_agents_zone(false, w, cx);
-                assert!(!shell.workspace.agents_zone);
-                assert!(!shell.personal_mono_active(cx));
-                shell.set_agents_zone(true, w, cx);
-                assert_eq!(monos.read(cx).active.as_deref(), Some(finance.as_str()));
-            })
-            .unwrap();
-        visual.run_until_parked();
-        // The original layout: the project rail holds the zone, without
-        // Search, Inbox and Notes.
+        assert!(visual.debug_bounds("rail-zone-agents").is_none());
+        assert!(visual.debug_bounds("sidebar-new-bot").is_none());
+        assert!(visual.debug_bounds("new-captain").is_none());
         window
             .update(visual, |shell, _, cx| {
                 shell.workspace.classic_layout = true;
@@ -2350,7 +2208,8 @@ mod tests {
             })
             .unwrap();
         visual.run_until_parked();
-        assert!(visual.debug_bounds("agents-rail").is_some());
-        assert!(visual.debug_bounds("rail-zone-agents").is_some());
+        assert!(visual.debug_bounds("agents-rail").is_none());
+        assert!(visual.debug_bounds("rail-zone-agents").is_none());
+        assert!(visual.debug_bounds("rail-zone-toggle").is_none());
     }
 }
